@@ -9,8 +9,9 @@
 
 	interface Props {
 		onConfigChange?: (enabled: boolean) => void;
+		onCandidateRowsChange?: (value: boolean) => void;
 	}
-	let { onConfigChange }: Props = $props();
+	let { onConfigChange, onCandidateRowsChange }: Props = $props();
 
 	let status: DumpStatus | null = $state(null);
 	let loading = $state(false);
@@ -21,6 +22,7 @@
 	let searchError = $state('');
 	let error = $state('');
 	let dumpEnabled = $state(true);
+	let useCandidateRows = $state(false);
 	// Request ownership only; keep these counters outside Svelte reactivity.
 	let statusRequestVersion = 0;
 	let dumpOperationVersion = 0;
@@ -51,6 +53,7 @@
 			if (requestVersion !== statusRequestVersion || operationVersion !== dumpOperationVersion) return;
 			status = nextStatus;
 			dumpEnabled = status.enabled;
+			useCandidateRows = status.use_candidate_rows ?? false;
 			// Recover a job that finished while Settings was closed. Internal
 			// refreshes after Clear or a WS terminal frame keep their own result.
 			if (restoreCompletedError && !downloading && !polling) {
@@ -304,6 +307,27 @@
 		}
 	}
 
+	async function toggleCandidateRows() {
+		dumpOperationVersion++;
+		useCandidateRows = !useCandidateRows;
+		onCandidateRowsChange?.(useCandidateRows);
+		try {
+			const cfg = await api.config.getConfig();
+			const meta = (cfg as any).metadata || {};
+			meta.r18dev_dump = { ...(meta.r18dev_dump || {}), use_candidate_rows: useCandidateRows };
+			(cfg as any).metadata = meta;
+			await api.request('/api/v1/config', {
+				method: 'PUT',
+				body: JSON.stringify(cfg),
+			});
+		} catch (e) {
+			// Revert on error
+			useCandidateRows = !useCandidateRows;
+			onCandidateRowsChange?.(useCandidateRows);
+			downloadError = e instanceof Error ? e.message : m.settings_r18dev_update_config_failed();
+		}
+	}
+
 	function formatBytes(bytes: number): string {
 		if (bytes < 1024) return `${bytes} B`;
 		if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -362,6 +386,26 @@
 			onclick={toggleDumpEnabled}
 		>
 			<span class="inline-block h-4 w-4 transform rounded-full bg-white transition-transform {dumpEnabled ? 'translate-x-6' : 'translate-x-1'}"></span>
+		</button>
+	</div>
+
+	<!-- Opt-in: build results from unverified candidate rows (skips the HTTP request) -->
+	<div class="flex items-center justify-between mb-4">
+		<div>
+			<label class="text-sm font-medium" for="dump-candidate-rows">{m.settings_r18dev_candidate_rows_label()}</label>
+			<p class="text-xs text-muted-foreground mt-1">{m.settings_r18dev_candidate_rows_desc()}</p>
+		</div>
+		<button
+			id="dump-candidate-rows"
+			type="button"
+			role="switch"
+			aria-checked={useCandidateRows}
+			aria-label={m.settings_r18dev_candidate_rows_label()}
+			disabled={!dumpEnabled}
+			class="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 {useCandidateRows ? 'bg-primary' : 'bg-muted'}"
+			onclick={toggleCandidateRows}
+		>
+			<span class="inline-block h-4 w-4 transform rounded-full bg-white transition-transform {useCandidateRows ? 'translate-x-6' : 'translate-x-1'}"></span>
 		</button>
 	</div>
 

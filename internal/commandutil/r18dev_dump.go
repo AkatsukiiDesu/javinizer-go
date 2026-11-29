@@ -54,6 +54,7 @@ func OpenR18DevDumpLookup(cfg *config.Config) (models.R18DevDumpLookup, io.Close
 	if err != nil {
 		return nil, nil, fmt.Errorf("r18.dev dump lookup disabled: failed to open %s: %w", path, err)
 	}
+	store.SetCandidateRows(rc.UseCandidateRows)
 	logging.Infof("R18.dev dump lookup enabled: %s", path)
 	return store, store, nil
 }

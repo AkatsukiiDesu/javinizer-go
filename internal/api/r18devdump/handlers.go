@@ -64,17 +64,18 @@ func newDumpHandler(rt *core.APIRuntime) *dumpHandler {
 
 // dumpStatusResponse is the JSON shape returned by GET /status.
 type dumpStatusResponse struct {
-	Present       bool   `json:"present"`
-	Running       bool   `json:"running"`
-	LastError     string `json:"last_error,omitempty"`
-	LastErrorKind string `json:"last_error_kind,omitempty"`
-	RowCount      int64  `json:"row_count,omitempty"`
-	SourceURL     string `json:"source_url,omitempty"`
-	SourceDate    string `json:"source_date,omitempty"`
-	ImportedAt    string `json:"imported_at,omitempty"`
-	Path          string `json:"path"`
-	SizeBytes     int64  `json:"size_bytes,omitempty"`
-	Enabled       bool   `json:"enabled"`
+	Present          bool   `json:"present"`
+	Running          bool   `json:"running"`
+	LastError        string `json:"last_error,omitempty"`
+	LastErrorKind    string `json:"last_error_kind,omitempty"`
+	RowCount         int64  `json:"row_count,omitempty"`
+	SourceURL        string `json:"source_url,omitempty"`
+	SourceDate       string `json:"source_date,omitempty"`
+	ImportedAt       string `json:"imported_at,omitempty"`
+	Path             string `json:"path"`
+	SizeBytes        int64  `json:"size_bytes,omitempty"`
+	Enabled          bool   `json:"enabled"`
+	UseCandidateRows bool   `json:"use_candidate_rows"`
 }
 
 // getStatus godoc
@@ -89,8 +90,9 @@ func (h *dumpHandler) getStatus(c *gin.Context) {
 	path := resolveDumpPath(cfg)
 
 	resp := dumpStatusResponse{
-		Path:    path,
-		Enabled: cfg.Metadata.R18DevDump.Enabled,
+		Path:             path,
+		Enabled:          cfg.Metadata.R18DevDump.Enabled,
+		UseCandidateRows: cfg.Metadata.R18DevDump.UseCandidateRows,
 	}
 
 	// Don't open the dump file while an import is in progress — on Windows,

@@ -2286,6 +2286,8 @@
   "settings_proxy_username_placeholder": "ユーザー名 (任意)",
   "settings_proxy_verified": "✓ 検証済み",
   "settings_r18dev_absent": "ダンプはダウンロードされていません。r18.dev スクレーパーは HTTP フォールバックを使用します (低速)。",
+  "settings_r18dev_candidate_rows_desc": "IDがコンテンツIDのみでダンプ行と一致する場合 (公開されたDVD品番やタイトルなし)、r18.devから再取得せずダンプから結果を生成します。高速でレート制限も回避できます。英語タイトルがない場合は翻訳処理に任されます。既定はオフ。",
+  "settings_r18dev_candidate_rows_label": "未検証のダンプ行を使用 (HTTPを省略)",
   "settings_r18dev_check_updates": "更新を確認",
   "settings_r18dev_clear_confirm_clear": "ダンプをクリア",
   "settings_r18dev_clear_confirm_desc": "これによりローカルの r18.dev ダンプデータベースを削除します。再ダウンロードするまでスクレーパーは HTTP の content_id 解決にフォールバックします。",

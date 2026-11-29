@@ -278,3 +278,22 @@ func TestE2E_NewDependencies_CorruptDumpWarned(t *testing.T) {
 	require.True(t, ok, "r18dev scraper should be registered despite corrupt dump")
 	require.NotNil(t, instance)
 }
+
+// use_candidate_rows must travel from config to the opened store, and default off.
+func TestOpenR18DevDumpLookup_CandidateRowsOptIn(t *testing.T) {
+	path := seedDumpDB(t)
+	for _, want := range []bool{false, true} {
+		cfg := dumpConfig(t, path)
+		cfg.Metadata.R18DevDump.UseCandidateRows = want
+
+		lookup, closer, err := OpenR18DevDumpLookup(cfg)
+		require.NoError(t, err)
+		require.NotNil(t, lookup)
+		t.Cleanup(func() { _ = closer.Close() })
+
+		opt, ok := lookup.(interface{ CandidateRowsEnabled() bool })
+		require.True(t, ok, "the opened store must expose the opt-in capability")
+		assert.Equal(t, want, opt.CandidateRowsEnabled())
+	}
+	assert.False(t, config.DefaultConfig(nil, nil).Metadata.R18DevDump.UseCandidateRows, "must default to off")
+}

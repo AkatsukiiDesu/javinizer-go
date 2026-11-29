@@ -1307,6 +1307,7 @@ export interface MetadataConfig {
 export interface R18DevDumpConfig {
 	enabled: boolean;
 	path: string;
+	use_candidate_rows?: boolean;
 }
 
 export interface MatchingConfig {
@@ -1723,6 +1724,7 @@ export interface DumpStatus {
 	path: string;
 	size_bytes?: number;
 	enabled: boolean;
+	use_candidate_rows?: boolean;
 }
 
 export interface DumpSearchMatch {

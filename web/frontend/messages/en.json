@@ -2313,6 +2313,8 @@
   "settings_proxy_username_placeholder": "Username (optional)",
   "settings_proxy_verified": "✓ Verified",
   "settings_r18dev_absent": "No dump downloaded. The r18.dev scraper uses HTTP fallback (slower).",
+  "settings_r18dev_candidate_rows_desc": "When an ID matches a dump row only by content ID (no published DVD ID or title), build the result from the dump instead of fetching it from r18.dev again. Faster and avoids rate limits; a missing English title is left for your translation step. Off by default.",
+  "settings_r18dev_candidate_rows_label": "Use unverified dump rows (skip HTTP)",
   "settings_r18dev_check_updates": "Check for Updates",
   "settings_r18dev_clear_confirm_clear": "Clear Dump",
   "settings_r18dev_clear_confirm_desc": "This will delete the local r18.dev dump database. The scraper will fall back to HTTP content_id resolution until you re-download it.",

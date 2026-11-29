@@ -259,6 +259,15 @@ func (s *scraper) resolveDumpMediaURLs(d *models.DumpMovie, result *models.Scrap
 	}
 }
 
+// candidateRowLookup is the optional capability behind the use_candidate_rows
+// setting: a lookup that can load a full row by exact content_id and says
+// whether the user opted in. It is deliberately not part of
+// models.R18DevDumpLookup so other implementations and mocks keep compiling.
+type candidateRowLookup interface {
+	CandidateRowsEnabled() bool
+	LookupMovieByContentID(ctx context.Context, contentID string) (*models.DumpMovie, error)
+}
+
 // searchFromDump is the dump fast path for Search. On a dvd_id_norm hit it
 // returns a complete ScraperResult with zero HTTP. On a miss it expands the ID
 // into ordered content_id candidates (MatchByDisplayID) so Search can fetch
@@ -346,6 +355,35 @@ func (s *scraper) searchFromDump(ctx context.Context, id string) (*models.Scrape
 		if !trusted {
 			logging.Debugf("R18: dump candidates for %s are not a canonical prefix, falling back to HTTP", id)
 			return nil, nil
+		}
+		// Opt-in (metadata.r18dev_dump.use_candidate_rows): build the result from
+		// the first candidate row that exists in the dump instead of re-fetching it
+		// over HTTP, even when that row has no published dvd_id or title_en
+		// (downstream translation fills the title). The candidates already passed
+		// MatchByDisplayID's identity filter and the canonical-prefix gate above.
+		// Marker (remaster) queries keep the verified HTTP path: their identity
+		// rules live in the resolver, not in the dump. A genuine miss moves to the
+		// next candidate; a real database error degrades to the HTTP candidate
+		// fetch so a damaged dump never blocks resolution.
+		if rows, ok := s.dumpLookup.(candidateRowLookup); ok && !markerQuery && rows.CandidateRowsEnabled() {
+			for _, c := range candidates {
+				row, rowErr := rows.LookupMovieByContentID(ctx, c.ContentID)
+				switch {
+				case rowErr == nil:
+					logging.Debugf("R18: dump candidate row resolved %s -> %s (zero HTTP, use_candidate_rows)", id, c.ContentID)
+					return s.resultFromDump(row), nil
+				case errors.Is(rowErr, models.ErrDumpMiss):
+					// row absent from the dump; try the next candidate
+				case errors.Is(rowErr, context.Canceled), errors.Is(rowErr, context.DeadlineExceeded):
+					logging.Debugf("R18: dump candidate row lookup cancelled for %s: %v", id, rowErr)
+					return nil, nil
+				default:
+					logging.Warnf("R18: dump candidate row lookup error for %s, falling back to HTTP: %v", id, rowErr)
+					return nil, candidates
+				}
+			}
+			logging.Debugf("R18: dump candidates for %s have no full rows, falling back to HTTP fetch", id)
+			return nil, candidates
 		}
 		logging.Debugf("R18: dump candidates for %s -> %s (+%d more)", id, candidates[0].ContentID, len(candidates)-1)
 		return nil, candidates

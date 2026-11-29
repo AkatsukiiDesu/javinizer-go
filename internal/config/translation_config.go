@@ -312,6 +312,7 @@ type tagDatabaseConfig struct {
 type R18DevDumpConfig struct {
 	Enabled bool   `yaml:"enabled" json:"enabled"` // Consult local dump before HTTP content_id resolution
 	Path    string `yaml:"path" json:"path"`       // Sidecar SQLite path (empty = default data/r18dev/r18dev_dump.db)
+	UseCandidateRows bool `yaml:"use_candidate_rows" json:"use_candidate_rows"` // Build results from unverified dump candidate rows (skips HTTP)
 }
 
 // completenessConfig holds completeness scoring configuration

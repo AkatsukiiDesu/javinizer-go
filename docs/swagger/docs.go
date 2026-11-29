@@ -8279,6 +8279,10 @@ const docTemplate = `{
                 "path": {
                     "description": "Sidecar SQLite path (empty = default data/r18dev/r18dev_dump.db)",
                     "type": "string"
+                },
+                "use_candidate_rows": {
+                    "description": "Build results from unverified dump candidate rows (skips HTTP)",
+                    "type": "boolean"
                 }
             }
         },
@@ -10181,6 +10185,9 @@ const docTemplate = `{
                 },
                 "source_url": {
                     "type": "string"
+                },
+                "use_candidate_rows": {
+                    "type": "boolean"
                 }
             }
         },

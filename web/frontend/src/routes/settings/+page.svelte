@@ -232,7 +232,7 @@
 			<FileOperationsSettingsSection config={settings.settingsConfig} selectClass={settings.selectClass} />
 			<OutputSettingsSection config={settings.settingsConfig} inputClass={settings.inputClass} selectClass={settings.selectClass} />
 			<DatabaseSettingsSection config={settings.settingsConfig} inputClass={settings.inputClass} selectClass={settings.selectClass} />
-			<R18DevDumpSection onConfigChange={(enabled) => { if (settings.settingsConfig) { const meta = settings.settingsConfig.metadata || (settings.settingsConfig as any).metadata || {}; meta.r18dev_dump = { enabled, path: meta.r18dev_dump?.path ?? '' }; (settings.settingsConfig as any).metadata = meta; } }} />
+			<R18DevDumpSection onCandidateRowsChange={(value) => { if (settings.settingsConfig) { const meta = settings.settingsConfig.metadata || (settings.settingsConfig as any).metadata || {}; meta.r18dev_dump = { ...(meta.r18dev_dump || {}), use_candidate_rows: value }; (settings.settingsConfig as any).metadata = meta; } }} onConfigChange={(enabled) => { if (settings.settingsConfig) { const meta = settings.settingsConfig.metadata || (settings.settingsConfig as any).metadata || {}; meta.r18dev_dump = { ...(meta.r18dev_dump || {}), enabled, path: meta.r18dev_dump?.path ?? '' }; (settings.settingsConfig as any).metadata = meta; } }} />
 			<ApiTokensSection onTokenDisplay={handleTokenDisplay} />
 			<SettingsSection title={m.settings_genre_replacements_title()} description={m.settings_genre_replacements_inline_desc()} defaultExpanded={false}>
 				<div class="space-y-4">

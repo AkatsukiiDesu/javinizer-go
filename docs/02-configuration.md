@@ -539,6 +539,7 @@ metadata:
   r18dev_dump:
     enabled: true                                # Activates automatically once the dump is downloaded (default: true)
     path: data/r18dev/r18dev_dump.db             # Sidecar SQLite path (relative to working dir)
+    use_candidate_rows: false                    # Opt-in: build results from unverified dump rows instead of HTTP (default: false)
 ```
 
 **enabled**: Whether the scraper consults the local dump. Defaults to `true`
@@ -550,6 +551,16 @@ flag never blocks scraping.
 `data/r18dev/r18dev_dump.db` (relative to the working directory, like the main
 DB). Point this at a shared location to reuse one dump across multiple
 Javinizer installs.
+
+**use_candidate_rows**: Opt-in, default `false`. Some dump rows are reachable
+only by their content ID — they have no published DVD ID and often no English
+title. By default the scraper still confirms those over HTTP before trusting
+them. When this is `true`, the scraper builds the result straight from the
+dump row instead, so no request to r18.dev is made. This is faster and avoids
+rate limits; a missing English title is simply left for your translation step
+(the Japanese title and description from the dump are kept). Remaster-marker IDs
+and anything that isn't in the dump still use the normal verified HTTP path.
+Also available as a toggle in the WebUI under Settings → r18.dev Dump.
 
 Besides `javinizer dump download`, the WebUI settings page can upload a dump manually (`r18.dev Dump` section): either the raw `r18dotdev_dump_YYYY-MM-DD.sql.gz` (downloaded anywhere — browser, another machine) or an already-built `r18dev_dump.db` sidecar copied from another install. Both are validated and hot-swapped; provenance for raw uploads comes from the filename, and embedded provenance of copied sidecars is preserved.
 

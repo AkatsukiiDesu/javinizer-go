@@ -2286,6 +2286,8 @@
   "settings_proxy_username_placeholder": "使用者名稱（選填）",
   "settings_proxy_verified": "✓ 已驗證",
   "settings_r18dev_absent": "未下載傾印。r18.dev 刮削器使用 HTTP 後援（較慢）。",
+  "settings_r18dev_candidate_rows_desc": "當某個 ID 僅透過內容 ID 比對到傾印列（沒有公開的 DVD 編號或標題）時，直接以傾印產生結果，不再從 r18.dev 擷取。速度更快且避免速率限制；缺少英文標題時交由翻譯步驟處理。預設關閉。",
+  "settings_r18dev_candidate_rows_label": "使用未驗證的傾印列（略過 HTTP）",
   "settings_r18dev_check_updates": "檢查更新",
   "settings_r18dev_clear_confirm_clear": "清除傾印",
   "settings_r18dev_clear_confirm_desc": "這將刪除本機 r18.dev 傾印資料庫。刮削器將後援至 HTTP content_id 解析，直到您重新下載。",

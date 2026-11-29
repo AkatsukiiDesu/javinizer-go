@@ -2286,6 +2286,8 @@
   "settings_proxy_username_placeholder": "用户名（可选）",
   "settings_proxy_verified": "✓ 已验证",
   "settings_r18dev_absent": "未下载数据库。r18.dev 刮削器使用 HTTP 回退（较慢）。",
+  "settings_r18dev_candidate_rows_desc": "当某个 ID 仅通过内容 ID 匹配到转储行（没有公开的 DVD 编号或标题）时，直接用转储生成结果，而不再从 r18.dev 获取。速度更快且避免速率限制；缺少英文标题时交由翻译步骤处理。默认关闭。",
+  "settings_r18dev_candidate_rows_label": "使用未验证的转储行（跳过 HTTP）",
   "settings_r18dev_check_updates": "检查更新",
   "settings_r18dev_clear_confirm_clear": "清除数据库",
   "settings_r18dev_clear_confirm_desc": "这将删除本地的 r18.dev 数据库转储。刮削器将回退到 HTTP content_id 解析，直到您重新下载。",

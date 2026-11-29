@@ -314,6 +314,10 @@ metadata:
     r18dev_dump:
         enabled: true  # Activates automatically once the dump is downloaded
         path: data/r18dev/r18dev_dump.db  # Sidecar SQLite path (relative to working dir)
+        # Opt-in: when an ID matches a dump row only by content_id (no published dvd_id or
+        # title), build the result from the dump instead of re-fetching it over HTTP.
+        # Faster and avoids rate limits; a missing English title is left to translation.
+        use_candidate_rows: false
 
     # Metadata translation pipeline
     translation:

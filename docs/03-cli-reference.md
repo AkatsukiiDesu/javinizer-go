@@ -405,6 +405,7 @@ metadata:
   r18dev_dump:
     enabled: true                                      # Activates automatically once the dump is downloaded
     path: data/r18dev/r18dev_dump.db                   # Sidecar SQLite path (relative to working dir)
+    use_candidate_rows: false                          # Opt-in: build results from unverified dump rows (skips HTTP)
 ```
 
 `enabled: true` is the default; the lookup is a no-op until the file exists,

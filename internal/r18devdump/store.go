@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 
 	"github.com/javinizer/javinizer-go/internal/logging"
@@ -29,6 +30,8 @@ const dmmCDNBase = "https://pics.dmm.co.jp/"
 type Store struct {
 	db   *sql.DB
 	path string
+
+	candidateRows atomic.Bool // metadata.r18dev_dump.use_candidate_rows
 
 	contentIndexMu     sync.Mutex
 	contentIndexKnown  bool
@@ -399,6 +402,15 @@ func (s *Store) LookupMovie(ctx context.Context, dvdID string) (*models.DumpMovi
 	m.SiteID = siteID.String
 	m.ServiceCode = serviceCode.String
 
+	s.populateMovie(ctx, &m, makerID, labelID, seriesID)
+
+	return &m, nil
+}
+
+// populateMovie loads every relation of an already-scanned videos row (maker,
+// label, series, director, trailer, actresses, categories) into m. It is shared
+// by LookupMovie and LookupMovieByContentID so both degrade identically.
+func (s *Store) populateMovie(ctx context.Context, m *models.DumpMovie, makerID, labelID, seriesID sql.NullString) {
 	// Joined entities. A missing row on a join is not an error (the movie
 	// simply has no maker/director/etc.). A real query failure on a
 	// non-critical join is logged at warn and the field degrades to nil/empty
@@ -459,7 +471,87 @@ func (s *Store) LookupMovie(ctx context.Context, dvdID string) (*models.DumpMovi
 			m.TrailerURL = t
 		}
 	}
+}
 
+// SetCandidateRows records whether the r18.dev scraper may build a full result
+// from a candidate-only dump row (one reachable by content_id but not verified
+// by a published dvd_id). Off by default; see CandidateRowsEnabled.
+func (s *Store) SetCandidateRows(enabled bool) {
+	if s != nil {
+		s.candidateRows.Store(enabled)
+	}
+}
+
+// CandidateRowsEnabled reports the opt-in set by SetCandidateRows
+// (metadata.r18dev_dump.use_candidate_rows). The r18.dev scraper discovers it
+// through an optional interface so models.R18DevDumpLookup stays unchanged.
+func (s *Store) CandidateRowsEnabled() bool {
+	return s != nil && s.candidateRows.Load()
+}
+
+// LookupMovieByContentID loads one fully-populated DumpMovie by its exact stored
+// content_id, with every relation joined. Unlike LookupMovie it performs NO
+// identity verification — the row need not carry a dvd_id or a title — so it is
+// only appropriate for content_ids that MatchByDisplayID already vetted, and only
+// when the user opted in (CandidateRowsEnabled). Returns models.ErrDumpMiss when
+// no row has that content_id; any other wrapped error means a degraded dump.
+func (s *Store) LookupMovieByContentID(ctx context.Context, contentID string) (*models.DumpMovie, error) {
+	if s == nil || contentID == "" {
+		return nil, models.ErrDumpMiss
+	}
+	var m models.DumpMovie
+	var makerID, labelID, seriesID, dvdIDCol sql.NullString
+	var titleEn, titleJa, commentEn, commentJa, sampleURL sql.NullString
+	var jacketFull, jacketThumb, galleryFirst, galleryLast sql.NullString
+	var thumbFirst, thumbLast sql.NullString
+	var siteID, serviceCode, releaseDate sql.NullString
+	var runtime sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `SELECT
+		content_id, dvd_id, title_en, title_ja, comment_en, comment_ja,
+		runtime_mins, release_date, sample_url,
+		maker_id, label_id, series_id,
+		jacket_full_url, jacket_thumb_url,
+		gallery_full_first, gallery_full_last,
+		gallery_thumb_first, gallery_thumb_last,
+		site_id, service_code
+		FROM videos WHERE content_id = ? LIMIT 1`, contentID,
+	).Scan(
+		&m.ContentID, &dvdIDCol, &titleEn, &titleJa, &commentEn, &commentJa,
+		&runtime, &releaseDate, &sampleURL,
+		&makerID, &labelID, &seriesID,
+		&jacketFull, &jacketThumb,
+		&galleryFirst, &galleryLast,
+		&thumbFirst, &thumbLast,
+		&siteID, &serviceCode,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, models.ErrDumpMiss
+	}
+	if err != nil {
+		return nil, fmt.Errorf("dump lookup movie by content_id %q: %w", contentID, err)
+	}
+
+	// Same column mapping as LookupMovie (keep the two in sync).
+	m.DVDID = dvdIDCol.String
+	m.TitleEn = titleEn.String
+	m.TitleJa = titleJa.String
+	m.CommentEn = commentEn.String
+	m.CommentJa = commentJa.String
+	m.Runtime = int(runtime.Int64)
+	m.ReleaseDate = releaseDate.String
+	m.SampleURL = sampleURL.String
+	m.JacketFullURL = jacketFull.String
+	m.JacketThumbURL = jacketThumb.String
+	m.GalleryFirst = galleryFirst.String
+	m.GalleryLast = galleryLast.String
+	if m.GalleryFirst == "" || m.GalleryLast == "" {
+		m.GalleryFirst = thumbFirst.String
+		m.GalleryLast = thumbLast.String
+	}
+	m.SiteID = siteID.String
+	m.ServiceCode = serviceCode.String
+
+	s.populateMovie(ctx, &m, makerID, labelID, seriesID)
 	return &m, nil
 }
 
