@@ -50,6 +50,7 @@ func Register(reg scraperutil.ScraperRegistrar) {
 				ScrapeActress:  deps.ScrapeActress,
 				Browser:        deps.Browser,
 				ContentIDRepo:  deps.ContentIDRepo,
+				R18DevDump:     deps.R18DevDump,
 			}
 			return newScraper(&deps.Settings, deps.GlobalProxy, deps.FlareSolverr, opts), nil
 		},

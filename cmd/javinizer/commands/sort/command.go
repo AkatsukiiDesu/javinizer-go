@@ -28,7 +28,7 @@ func NewCommand() *cobra.Command {
 	sortCmd.Flags().BoolP("recursive", "r", true, "Scan directories recursively")
 	sortCmd.Flags().StringP("dest", "d", "", "Destination directory (default: same as source)")
 	sortCmd.Flags().BoolP("move", "m", false, "Move files instead of copying")
-	sortCmd.Flags().String("link-mode", "none", "Link mode for copy operations: none, hard, soft")
+	sortCmd.Flags().String("link-mode", "", "Link mode for copy operations: auto, hard, soft, none/copy (default: output.link_mode from config, \"auto\")")
 	sortCmd.Flags().BoolP("nfo", "", true, "Generate NFO files")
 	sortCmd.Flags().BoolP("download", "", true, "Download media (covers, screenshots, etc.)")
 	sortCmd.Flags().Bool("extrafanart", false, "Download extrafanart (screenshots)")
@@ -62,7 +62,7 @@ func Run(cmd *cobra.Command, args []string, configFile string) error {
 	if err != nil {
 		return err
 	}
-	if moveFiles && linkModeRaw != "" && !strings.EqualFold(linkModeRaw, "none") {
+	if moveFiles && linkModeRaw != "" && !strings.EqualFold(linkModeRaw, "none") && !strings.EqualFold(linkModeRaw, "copy") {
 		return fmt.Errorf("--link-mode can only be used when --move is disabled")
 	}
 
@@ -85,6 +85,10 @@ func Run(cmd *cobra.Command, args []string, configFile string) error {
 		operationLabel = "HARDLINK"
 	} else if strings.EqualFold(linkModeRaw, "soft") {
 		operationLabel = "SOFTLINK"
+	} else if strings.EqualFold(linkModeRaw, "auto") {
+		operationLabel = "AUTO-LINK"
+	} else if linkModeRaw == "" {
+		operationLabel = "COPY/LINK" // per output.link_mode (default auto)
 	}
 
 	// Resolve context

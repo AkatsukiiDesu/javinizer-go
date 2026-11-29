@@ -56,6 +56,7 @@
 //	cfg.Database.LogLevel                   → api/core, database
 //	cfg.Database.Type                       → database
 //	cfg.Logging.Level                       → api/core
+//	cfg.Matching.ExcludeDirs                → scanner
 //	cfg.Matching.ExcludePatterns            → scanner
 //	cfg.Matching.Extensions                 → scanner
 //	cfg.Matching.MinSizeMB                  → scanner
@@ -134,6 +135,7 @@
 //	cfg.Output.Template.MaxTitleLength               → organizer
 //	cfg.Output.Operation.MoveSubtitles                → organizer
 //	cfg.Output.MediaFormat.PosterFallbackMode           → downloader
+//	cfg.Output.Operation.LinkMode                     → organizer
 //	cfg.Output.MediaFormat.PosterFormat                 → downloader, organizer
 //	cfg.Output.Operation.RenameFile                   → organizer
 //	cfg.Output.MediaFormat.ScreenshotFolder             → downloader, organizer

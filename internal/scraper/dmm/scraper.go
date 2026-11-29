@@ -49,6 +49,7 @@ type scraper struct {
 	useBrowser    bool
 	browserConfig models.BrowserConfig
 	contentIDRepo models.ContentIDMappingRepositoryInterface
+	dumpLookup    models.R18DevDumpLookup // optional local r18.dev dump: dvd_id -> content_id before any DMM search
 	proxyProfile  *models.ProxyProfile
 	proxyOverride *models.ProxyConfig
 	downloadProxy *models.ProxyConfig
@@ -78,6 +79,7 @@ type dmmOptions struct {
 	ScrapeActress  bool
 	Browser        models.BrowserConfig
 	ContentIDRepo  models.ContentIDMappingRepositoryInterface
+	R18DevDump     models.R18DevDumpLookup
 }
 
 // newScraper creates a new DMM scraper.
@@ -102,6 +104,7 @@ func newScraper(settings *models.ScraperSettings, globalProxy *models.ProxyConfi
 		useBrowser:    settings.ShouldUseBrowser(opts.Browser.Enabled),
 		browserConfig: opts.Browser,
 		contentIDRepo: opts.ContentIDRepo,
+		dumpLookup:    opts.R18DevDump,
 		proxyProfile:  proxyProfile,
 		proxyOverride: settings.Proxy,
 		downloadProxy: settings.DownloadProxy,

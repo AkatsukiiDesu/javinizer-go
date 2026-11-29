@@ -1448,3 +1448,35 @@ func TestNewOrganizer_CustomLinker_Used(t *testing.T) {
 		t.Errorf("Expected linker to be the provided MemLinker, got %T", org.linker)
 	}
 }
+
+func TestParseLinkMode_AutoCopyAndUnset(t *testing.T) {
+	cases := map[string]LinkMode{
+		"":      LinkModeNone,
+		"none":  LinkModeCopy,
+		"copy":  LinkModeCopy,
+		" AUTO": LinkModeAuto,
+		"Hard":  LinkModeHard,
+		"soft":  LinkModeSoft,
+	}
+	for raw, want := range cases {
+		got, err := ParseLinkMode(raw)
+		if err != nil {
+			t.Fatalf("ParseLinkMode(%q) returned error: %v", raw, err)
+		}
+		if got != want {
+			t.Fatalf("ParseLinkMode(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
+func TestEffectiveLinkMode(t *testing.T) {
+	if got := effectiveLinkMode(LinkModeNone, LinkModeAuto); got != LinkModeAuto {
+		t.Fatalf("unset command mode should use configured default, got %q", got)
+	}
+	if got := effectiveLinkMode(LinkModeCopy, LinkModeAuto); got != LinkModeCopy {
+		t.Fatalf("explicit copy must beat the configured default, got %q", got)
+	}
+	if got := effectiveLinkMode(LinkModeNone, LinkModeNone); got != LinkModeCopy {
+		t.Fatalf("hand-built config without a default must copy, got %q", got)
+	}
+}

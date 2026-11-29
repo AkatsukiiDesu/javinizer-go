@@ -189,7 +189,7 @@ javinizer sort <path> [flags]
     --force-refresh      # Force refresh metadata from scrapers (clear cache)
 -f, --force-update       # Force update existing files
 -h, --help               # Help for sort command
-    --link-mode string   # Link mode for copy operations: none, hard, soft (default "none")
+    --link-mode string   # Link mode for copy operations: auto, hard, soft, none (default: output.link_mode, "auto")
 -m, --move               # Move files instead of copying
     --nfo                # Generate NFO files (default true)
 -r, --recursive          # Scan subdirectories recursively (default true)
@@ -444,7 +444,7 @@ javinizer tui [path] [flags]
 -d, --dest string            # Destination directory (default: same as source)
 -r, --recursive              # Scan subdirectories recursively (default true)
 -m, --move                   # Move files instead of copying
-    --link-mode string       # Link mode for copy operations: none, hard, soft (default "none")
+    --link-mode string       # Link mode for copy operations: auto, hard, soft, none (default: output.link_mode, "auto")
 -n, --dry-run                # Preview operations without making changes
     --extrafanart            # Download extrafanart (screenshots)
 -p, --scrapers strings       # Scraper priority (comma-separated, e.g., 'r18dev,dmm')

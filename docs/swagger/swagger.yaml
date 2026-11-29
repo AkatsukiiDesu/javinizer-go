@@ -2045,6 +2045,11 @@ definitions:
     type: object
   github_com_javinizer_javinizer-go_internal_config.MatchingConfig:
     properties:
+      exclude_dirs:
+        description: Directory name globs pruned from scans (never descended into)
+        items:
+          type: string
+        type: array
       exclude_patterns:
         items:
           type: string
@@ -2309,6 +2314,9 @@ definitions:
       group_unknown_actress_name:
         description: 'Folder name when group_actress is enabled and the actress list
           is empty or unknown (default: "@Unknown")'
+        type: string
+      link_mode:
+        description: How copy mode places files (auto, hard, soft, none or copy)
         type: string
       move_files:
         description: 'Move files instead of copying (default: false / copy)'

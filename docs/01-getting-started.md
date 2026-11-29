@@ -469,7 +469,8 @@ javinizer sort ~/Videos --move
 # Specify output destination
 javinizer sort ~/Videos --dest ~/Organized
 
-# Link files instead of copying (none | hard | soft)
+# Override how files are placed when copying (auto | hard | soft | none). Default is auto:
+# hard link when possible (instant, no extra disk space), otherwise copy
 javinizer sort ~/Videos --link-mode hard
 
 # Skip NFO generation
@@ -564,7 +565,8 @@ javinizer sort $HOME\Videos --move
 # Specify output destination
 javinizer sort $HOME\Videos --dest $HOME\Organized
 
-# Link files instead of copying (none | hard | soft)
+# Override how files are placed when copying (auto | hard | soft | none). Default is auto:
+# hard link when possible (instant, no extra disk space), otherwise copy
 javinizer sort $HOME\Videos --link-mode hard
 
 # Skip NFO generation

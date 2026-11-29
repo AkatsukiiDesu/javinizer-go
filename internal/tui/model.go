@@ -666,7 +666,7 @@ func (m *Model) SetLinkMode(mode organizer.LinkMode) {
 // link modes are mutually exclusive (ValidateMoveLinkMode); if link mode is active,
 // enabling move is refused to preserve the startup invariant.
 func (m *Model) canEnableMoveMode() bool {
-	return m.linkMode == organizer.LinkModeNone
+	return m.linkMode.IsCopy()
 }
 
 // ResolveMoveMode determines the effective move mode for the TUI: an explicit
@@ -683,7 +683,7 @@ func ResolveMoveMode(configMoveFiles, moveFlagSet, moveFlagValue bool) bool {
 // enabled, since they are mutually exclusive. effectiveMove may originate from
 // config's move_files or the --move flag.
 func ValidateMoveLinkMode(effectiveMove bool, linkMode organizer.LinkMode) error {
-	if effectiveMove && linkMode != organizer.LinkModeNone {
+	if effectiveMove && !linkMode.IsCopy() {
 		return fmt.Errorf("--link-mode can only be used when move mode is disabled (move_files is false and --move is not set)")
 	}
 	return nil

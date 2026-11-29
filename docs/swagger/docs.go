@@ -7772,6 +7772,13 @@ const docTemplate = `{
         "github_com_javinizer_javinizer-go_internal_config.MatchingConfig": {
             "type": "object",
             "properties": {
+                "exclude_dirs": {
+                    "description": "Directory name globs pruned from scans (never descended into)",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "exclude_patterns": {
                     "type": "array",
                     "items": {
@@ -8166,6 +8173,10 @@ const docTemplate = `{
                 },
                 "group_unknown_actress_name": {
                     "description": "Folder name when group_actress is enabled and the actress list is empty or unknown (default: \"@Unknown\")",
+                    "type": "string"
+                },
+                "link_mode": {
+                    "description": "How copy mode places files (auto, hard, soft, none or copy)",
                     "type": "string"
                 },
                 "move_files": {

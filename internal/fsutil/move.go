@@ -2,7 +2,6 @@ package fsutil
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 
@@ -207,7 +206,7 @@ func copyFileDataFsDestReplaced(fs afero.Fs, src, dst string) (bool, error) {
 		return false, fmt.Errorf("failed to create destination: %w", sErr)
 	}
 
-	if _, err := io.Copy(handle, srcFile); err != nil {
+	if _, err := copyStream(handle, srcFile); err != nil {
 		DiscardFailedExclusiveStaging(fs, staged, handle)
 		return false, fmt.Errorf("failed to copy data: %w", err)
 	}

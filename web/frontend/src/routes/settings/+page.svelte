@@ -229,7 +229,7 @@
 
 			<CompletenessSettingsSection config={settings.settingsConfig} inputClass={settings.inputClass} selectClass={settings.selectClass} />
 
-			<FileOperationsSettingsSection config={settings.settingsConfig} />
+			<FileOperationsSettingsSection config={settings.settingsConfig} selectClass={settings.selectClass} />
 			<OutputSettingsSection config={settings.settingsConfig} inputClass={settings.inputClass} selectClass={settings.selectClass} />
 			<DatabaseSettingsSection config={settings.settingsConfig} inputClass={settings.inputClass} selectClass={settings.selectClass} />
 			<R18DevDumpSection onConfigChange={(enabled) => { if (settings.settingsConfig) { const meta = settings.settingsConfig.metadata || (settings.settingsConfig as any).metadata || {}; meta.r18dev_dump = { enabled, path: meta.r18dev_dump?.path ?? '' }; (settings.settingsConfig as any).metadata = meta; } }} />

@@ -5,13 +5,17 @@
 	import FormTextInput from '$lib/components/settings/FormTextInput.svelte';
 	import FormToggle from '$lib/components/settings/FormToggle.svelte';
 	import { FolderOutput, FolderOpen, FileText, FileEdit } from 'lucide-svelte';
-	import type { OperationMode, SettingsConfig } from '$lib/api/types';
+	import type { LinkMode, OperationMode, SettingsConfig } from '$lib/api/types';
 
 	interface Props {
 		config: SettingsConfig;
+		selectClass?: string;
 	}
 
-	let { config }: Props = $props();
+	let { config, selectClass = '' }: Props = $props();
+
+	// An unset/legacy value behaves as "auto" on the backend (the default).
+	let linkMode: LinkMode = $derived((config?.output?.link_mode || 'auto') as LinkMode);
 
 	let effectiveMode: OperationMode = $derived(
 		(config?.output?.operation_mode || 'organize') as OperationMode
@@ -78,6 +82,24 @@
 			config.output.rename_file = val;
 		}}
 	/>
+
+	<div>
+		<label class="block text-sm font-medium mb-2" for="file-ops-link-mode">{m.settings_file_ops_link_mode_label()}</label>
+		<select
+			id="file-ops-link-mode"
+			class={selectClass}
+			value={linkMode}
+			onchange={(e) => {
+				config.output.link_mode = e.currentTarget.value as LinkMode;
+			}}
+		>
+			<option value="auto">{m.settings_file_ops_link_mode_auto()}</option>
+			<option value="hard">{m.settings_file_ops_link_mode_hard()}</option>
+			<option value="soft">{m.settings_file_ops_link_mode_soft()}</option>
+			<option value="none">{m.settings_file_ops_link_mode_copy()}</option>
+		</select>
+		<p class="text-xs text-muted-foreground mt-1">{m.settings_file_ops_link_mode_desc()}</p>
+	</div>
 
 	<SettingsSubsection title={m.settings_file_ops_revert_subsection()}>
 		<FormToggle

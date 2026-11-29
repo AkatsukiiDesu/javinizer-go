@@ -262,6 +262,7 @@ type MatchingConfig struct {
 	Extensions      []string `yaml:"extensions" json:"extensions"`
 	MinSizeMB       int      `yaml:"min_size_mb" json:"min_size_mb"`
 	ExcludePatterns []string `yaml:"exclude_patterns" json:"exclude_patterns"`
+	ExcludeDirs     []string `yaml:"exclude_dirs" json:"exclude_dirs"` // Directory name globs pruned from scans (never descended into)
 	RegexEnabled    bool     `yaml:"regex_enabled" json:"regex_enabled"`
 	RegexPattern    string   `yaml:"regex_pattern" json:"regex_pattern"`
 }
@@ -299,7 +300,8 @@ type OutputOperationConfig struct {
 	GroupUnknownActressName string                      `yaml:"group_unknown_actress_name" json:"group_unknown_actress_name"` // Folder name when group_actress is enabled and the actress list is empty or unknown (default: "@Unknown")
 	MoveSubtitles           bool                        `yaml:"move_subtitles" json:"move_subtitles"`
 	MoveFiles               bool                        `yaml:"move_files" json:"move_files"` // Move files instead of copying (default: false / copy)
-	SubtitleExtensions      []string                    `yaml:"subtitle_extensions" json:"subtitle_extensions"`
+	LinkMode                string                      `yaml:"link_mode" json:"link_mode"`   // How copy mode places files (auto, hard, soft, none or copy)
+	SubtitleExtensions     []string                    `yaml:"subtitle_extensions" json:"subtitle_extensions"`
 }
 
 // OutputMediaFormatConfig controls media filename templates.

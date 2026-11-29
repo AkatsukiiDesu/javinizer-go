@@ -34,7 +34,7 @@ func NewCommand() *cobra.Command {
 	tuiCmd.Flags().BoolP("recursive", "r", true, "Scan directories recursively")
 	tuiCmd.Flags().BoolP("move", "m", false, "Move files instead of copying")
 	tuiCmd.Flags().BoolP("dry-run", "n", false, "Preview operations without making changes")
-	tuiCmd.Flags().String("link-mode", "none", "Link mode for copy operations: none, hard, soft")
+	tuiCmd.Flags().String("link-mode", "", "Link mode for copy operations: auto, hard, soft, none/copy (default: output.link_mode from config, \"auto\")")
 	tuiCmd.Flags().Bool("extrafanart", false, "Download extrafanart (screenshots)")
 	tuiCmd.Flags().StringSliceP("scrapers", "p", nil, "Scraper priority (comma-separated, e.g., 'r18dev,dmm')")
 	tuiCmd.Flags().Bool("update-mode", false, "Update mode: merge metadata with existing NFO and skip file organization")
@@ -77,7 +77,7 @@ func run(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	if moveFiles && linkModeRaw != "" && !strings.EqualFold(linkModeRaw, "none") {
+	if moveFiles && linkModeRaw != "" && !strings.EqualFold(linkModeRaw, "none") && !strings.EqualFold(linkModeRaw, "copy") {
 		return fmt.Errorf("--link-mode can only be used when --move is disabled")
 	}
 	if preset != "" {

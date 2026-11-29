@@ -257,6 +257,7 @@ func defaultOutputConfig() OutputConfig {
 			GroupUnknownActressName: "@Unknown", // Default unknown-actress name when group_actress is enabled and the actress list is empty or unknown
 			MoveSubtitles:           false,
 			MoveFiles:               false,
+			LinkMode:                "auto", // Hard link when possible (no data copied), fall back to copy
 			SubtitleExtensions:      []string{".srt", ".ass", ".ssa", ".smi", ".vtt"},
 		},
 		MediaFormat: OutputMediaFormatConfig{
@@ -325,6 +326,7 @@ func DefaultConfig(priorities []string, defaults map[string]*models.ScraperSetti
 			Extensions:      []string{".mp4", ".mkv", ".avi", ".wmv", ".flv"},
 			MinSizeMB:       0,
 			ExcludePatterns: []string{"*-trailer*", "*-sample*"},
+			ExcludeDirs:     []string{"@eaDir", "#recycle", ".actors", "extrafanart", "$RECYCLE.BIN", "System Volume Information", ".Trash-*", ".AppleDouble", "lost+found"},
 			RegexEnabled:    false,
 			RegexPattern:    `([a-zA-Z|tT28]+-\d+[zZ]?[eE]?)(?:-pt)?(\d{1,2})?`,
 		},

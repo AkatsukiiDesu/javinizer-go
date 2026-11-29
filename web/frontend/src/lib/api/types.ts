@@ -1317,6 +1317,8 @@ export interface MatchingConfig {
 	regex_pattern: string;
 }
 
+export type LinkMode = 'auto' | 'hard' | 'soft' | 'none' | 'copy';
+
 export interface OutputConfig {
 	folder_format: string;
 	file_format: string;
@@ -1332,6 +1334,7 @@ export interface OutputConfig {
 	subtitle_extensions: string[];
 	operation_mode: OperationMode;
 	rename_file: boolean;
+	link_mode?: LinkMode;
 	allow_revert: boolean;
 	group_actress: boolean;
 	group_actress_min?: number;

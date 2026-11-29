@@ -50,7 +50,7 @@ func TestFlags_DefaultValues(t *testing.T) {
 	assert.False(t, move, "move should default to false (copy mode)")
 
 	linkMode, _ := cmd.Flags().GetString("link-mode")
-	assert.Equal(t, "none", linkMode, "link-mode should default to none")
+	assert.Equal(t, "", linkMode, "link-mode should default to unset so output.link_mode (auto) applies")
 
 	nfo, _ := cmd.Flags().GetBool("nfo")
 	assert.True(t, nfo, "nfo should default to true")

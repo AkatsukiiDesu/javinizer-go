@@ -49,6 +49,7 @@ func (c *Config) Clone() *Config {
 	// Deep-copy Matching slice fields
 	cp.Matching.Extensions = cloneStringSlice(c.Matching.Extensions)
 	cp.Matching.ExcludePatterns = cloneStringSlice(c.Matching.ExcludePatterns)
+	cp.Matching.ExcludeDirs = cloneStringSlice(c.Matching.ExcludeDirs)
 
 	// Deep-copy Output slice fields
 	cp.Output.Template.SubfolderFormat = cloneStringSlice(c.Output.Template.SubfolderFormat)

@@ -131,7 +131,7 @@ var publishStagedBoundRestream = func(src afero.File, dst io.Writer) error {
 	if _, err := src.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	_, err := io.Copy(dst, src)
+	_, err := copyStream(dst, src)
 	return err
 }
 

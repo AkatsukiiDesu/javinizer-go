@@ -2,6 +2,7 @@ package dmm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -63,6 +64,30 @@ func (s *scraper) resolveContentIDFresh(ctx context.Context, id, normalizedID, f
 	}
 	if foldedMarker != "" {
 		return s.resolveRemasterContentID(ctx, id, normalizedID, foldedMarker, series, catalogSuffix)
+	}
+
+	// Plain display IDs only: content-id and remaster inputs were handled above
+	// because they need their own identity verification.
+	// Local r18.dev dump: a dvd_id -> content_id hit costs one indexed SQLite
+	// read instead of one or more rate-limited DMM search requests. The dump
+	// mirrors DMM's own content_ids, and LookupByDVDID answers only when the ID
+	// maps to a single service row (an ambiguous ID is a miss, so the search
+	// below decides). Nothing is persisted: the
+	// dump is already a local read, and writing here would only add contention
+	// on the single-writer main database. A miss or any error falls through to
+	// the search exactly as if no dump were configured.
+	if s.dumpLookup != nil {
+		switch cid, err := s.dumpLookup.LookupByDVDID(ctx, id); {
+		case err == nil && cid != "":
+			logging.Debugf("DMM: Resolved content-id for %s from local r18.dev dump: %s (no search)", id, cid)
+			return cid, nil
+		case err == nil || errors.Is(err, models.ErrDumpMiss):
+			// genuine miss — search below
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			return "", fmt.Errorf("DMM: dump lookup cancelled: %w", err)
+		default:
+			logging.Warnf("DMM: dump lookup error for %s, falling back to search: %v", id, err)
+		}
 	}
 
 	contentID := normalizeContentID(id)

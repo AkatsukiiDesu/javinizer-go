@@ -1,11 +1,11 @@
 package fsutil
 
 import (
+	"io"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -272,7 +272,7 @@ func copyStreamNoReplaceInstallReproof(fs afero.Fs, srcFile afero.File, dst stri
 	if err != nil {
 		return nil, fmt.Errorf("no-replace copy: exclusive staging for %s: %w", dst, err)
 	}
-	if _, err := io.Copy(handle, srcFile); err != nil {
+	if _, err := copyStream(handle, srcFile); err != nil {
 		DiscardFailedExclusiveStaging(fs, staged, handle)
 		return nil, fmt.Errorf("no-replace copy: stream into staging for %s: %w", dst, err)
 	}

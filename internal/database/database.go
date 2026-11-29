@@ -139,8 +139,9 @@ func dsnParamSep(dsn string) byte {
 	return '?'
 }
 
-// enhanceFileSQLiteDSN appends WAL journal mode and a 5s busy timeout to a
-// file-backed SQLite DSN, preserving any existing query parameters.
+// enhanceFileSQLiteDSN appends WAL journal mode, a 5s busy timeout and (under
+// WAL) synchronous=NORMAL to a file-backed SQLite DSN, preserving any existing
+// query parameters.
 func enhanceFileSQLiteDSN(dsn string) string {
 	lower := strings.ToLower(dsn)
 	sep := dsnParamSep(dsn)
@@ -150,6 +151,16 @@ func enhanceFileSQLiteDSN(dsn string) string {
 	}
 	if !strings.Contains(lower, "_busy_timeout=") {
 		additions = append(additions, "_busy_timeout=5000")
+	}
+	// synchronous=NORMAL is the standard pairing with WAL: still crash-safe (a
+	// power loss can only roll back the last commits, never corrupt the file) but
+	// skips an fsync on every commit, which noticeably speeds up the batch
+	// persistence phase. Only applied when WAL is actually in effect and the
+	// caller has not chosen a level themselves.
+	walInEffect := !strings.Contains(lower, "_journal_mode=") && !strings.Contains(lower, "_pragma=journal_mode") ||
+		strings.Contains(lower, "_journal_mode=wal")
+	if walInEffect && !strings.Contains(lower, "_synchronous=") && !strings.Contains(lower, "_sync=") && !strings.Contains(lower, "_pragma=synchronous") {
+		additions = append(additions, "_synchronous=NORMAL")
 	}
 	if len(additions) == 0 {
 		return dsn

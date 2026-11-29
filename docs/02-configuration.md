@@ -676,6 +676,16 @@ file_matching:
   exclude_patterns:
     - '*-trailer*'
     - '*-sample*'
+  exclude_dirs:
+    - '@eaDir'
+    - '#recycle'
+    - .actors
+    - extrafanart
+    - $RECYCLE.BIN
+    - System Volume Information
+    - .Trash-*
+    - .AppleDouble
+    - lost+found
   regex_enabled: false
   regex_pattern: ([a-zA-Z|tT28]+-\d+[zZ]?[eE]?)(?:-pt)?(\d{1,2})?
 ```
@@ -689,6 +699,8 @@ file_matching:
 **exclude_patterns**: Glob patterns to exclude. Files matching these patterns are skipped:
 - `*-trailer*`: Excludes "IPX-535-trailer.mp4"
 - `*-sample*`: Excludes "sample-video.mp4"
+
+**exclude_dirs**: Directory-name glob patterns that scans never descend into. Pruning a directory skips every file beneath it without a single filesystem call, which makes scans of NAS shares (Synology `@eaDir`, `#recycle`, Windows `$RECYCLE.BIN`, Kodi `extrafanart`/`.actors`) much faster. The directory you explicitly point a scan at is never pruned, even if its name matches.
 
 **regex_enabled**: Enable custom regex for ID extraction.
 
@@ -1521,6 +1533,9 @@ output:
     - .vtt
   # Move files instead of copying (default: false / copy). Persisted by the TUI Settings toggle.
   move_files: false
+  # How files are placed when move_files is false: auto (default: hard link when possible,
+  # otherwise copy), hard, soft, or none/copy (always copy). Overridden by --link-mode / API link_mode.
+  link_mode: auto
   rename_file: true
   group_actress: false
   # group_actress_name: "@Group"

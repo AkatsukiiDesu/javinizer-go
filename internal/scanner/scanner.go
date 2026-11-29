@@ -22,6 +22,10 @@ type Scanner struct {
 	fs     afero.Fs
 	config *Config
 	extSet map[string]struct{}
+	// excludeFiles / excludeDirs are the config glob lists compiled once so the
+	// per-entry hot path does no glob parsing.
+	excludeFiles *nameMatcher
+	excludeDirs  *nameMatcher
 }
 
 // NewScanner returns a Scanner that selects files matching the configured extensions and exclude patterns.
@@ -31,9 +35,11 @@ func NewScanner(fs afero.Fs, cfg *Config) *Scanner {
 		extSet[strings.ToLower(ext)] = struct{}{}
 	}
 	return &Scanner{
-		fs:     fs,
-		config: cfg,
-		extSet: extSet,
+		fs:           fs,
+		config:       cfg,
+		extSet:       extSet,
+		excludeFiles: newNameMatcher(cfg.ExcludePatterns),
+		excludeDirs:  newNameMatcher(cfg.ExcludeDirs),
 	}
 }
 
@@ -135,23 +141,24 @@ func (s *Scanner) ScanWithFilter(ctx context.Context, rootPath string, maxFiles 
 			return nil // Continue scanning
 		}
 
-		// Use lstat to detect symlinks without following them.
-		info, statErr := s.lstatInfo(path)
-		if statErr != nil {
-			result.Errors = append(result.Errors, statErr)
-			return nil
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
+		// Symlinks are detected from the directory entry itself: WalkDir already
+		// read the entry type while listing the directory, so this costs no
+		// syscall (the previous per-entry lstat doubled the metadata round-trips,
+		// which is painful on NAS/SMB). Symlinks are never followed.
+		if d.Type()&os.ModeSymlink != 0 {
 			trackSkipped(result, path)
 			return nil
 		}
 
-		// For directories: skip if filter is set and directory name doesn't match
-		// Always process the root directory regardless of filter
+		// For directories: prune excluded trees (never descend into them), and
+		// skip when a name filter is set and the directory name doesn't match.
+		// Always process the root directory regardless of either.
 		if d.IsDir() {
-			if filterLower != "" && path != absPath {
-				dirName := strings.ToLower(d.Name())
-				if !strings.Contains(dirName, filterLower) {
+			if path != absPath {
+				if s.excludeDirs.matches(d.Name()) {
+					return filepath.SkipDir
+				}
+				if filterLower != "" && !strings.Contains(strings.ToLower(d.Name()), filterLower) {
 					// Skip this directory entirely - don't recurse into it
 					return filepath.SkipDir
 				}
@@ -169,27 +176,46 @@ func (s *Scanner) ScanWithFilter(ctx context.Context, rootPath string, maxFiles 
 			}
 		}
 
-		result.TotalScanned++
-
-		// Check if file matches criteria
-		if s.shouldIncludeFile(path, d) {
-			fmi := models.FileMatchInfo{
-				Path:      path,
-				Name:      d.Name(),
-				Extension: filepath.Ext(path),
-				Size:      info.Size(),
-				ModTime:   info.ModTime(),
-			}
-
-			result.Files = append(result.Files, fmi)
-
-			// Check if we've reached the file limit
-			if maxFiles > 0 && len(result.Files) >= maxFiles {
-				result.LimitReached = true
-				return filepath.SkipAll // Stop walking
-			}
-		} else {
+		// Cheap name-only rules first (extension, exclude patterns): non-video
+		// files — usually the bulk of a library tree — are rejected here without
+		// ever touching file metadata.
+		if !s.passesNameRules(path) {
+			result.TotalScanned++
 			trackSkipped(result, path)
+			return nil
+		}
+
+		// Only candidate videos pay for metadata, read through the scanner's own
+		// filesystem; the same info feeds both the size gate and the recorded
+		// Size/ModTime. A file whose metadata cannot be read is reported as an
+		// error and is not counted as scanned.
+		info, statErr := s.lstatInfo(path)
+		if statErr != nil {
+			result.Errors = append(result.Errors, statErr)
+			return nil
+		}
+		result.TotalScanned++
+		if info.Mode()&os.ModeSymlink != 0 {
+			trackSkipped(result, path)
+			return nil
+		}
+		if !s.passesSize(info.Size()) {
+			trackSkipped(result, path)
+			return nil
+		}
+
+		result.Files = append(result.Files, models.FileMatchInfo{
+			Path:      path,
+			Name:      d.Name(),
+			Extension: filepath.Ext(path),
+			Size:      info.Size(),
+			ModTime:   info.ModTime(),
+		})
+
+		// Check if we've reached the file limit
+		if maxFiles > 0 && len(result.Files) >= maxFiles {
+			result.LimitReached = true
+			return filepath.SkipAll // Stop walking
 		}
 
 		return nil
@@ -360,46 +386,44 @@ func (s *Scanner) ScanSingleFromHandle(dir *os.File, canonicalPath string) (*Sca
 	return result, nil
 }
 
-// shouldIncludeFile checks if a file should be included based on configuration
-func (s *Scanner) shouldIncludeFile(path string, entry os.DirEntry) bool {
-	// Check extension
+// passesNameRules applies the rules that need only the file name: a configured
+// extension and no matching exclude pattern. No filesystem access.
+func (s *Scanner) passesNameRules(path string) bool {
 	ext := strings.ToLower(filepath.Ext(path))
-	_, hasValidExt := s.extSet[ext]
-	if !hasValidExt {
+	if _, hasValidExt := s.extSet[ext]; !hasValidExt {
 		return false
 	}
+	return !s.excludeFiles.matches(filepath.Base(path))
+}
 
-	// Check exclude patterns (glob patterns)
-	basename := filepath.Base(path)
-	for _, pattern := range s.config.ExcludePatterns {
-		matched, err := filepath.Match(pattern, basename)
-		if err == nil && matched {
-			return false
-		}
+// passesSize applies the configured minimum size to an already-known size.
+func (s *Scanner) passesSize(size int64) bool {
+	if s.config.MinSizeMB <= 0 {
+		return true
+	}
+	return size >= int64(s.config.MinSizeMB)*1024*1024
+}
+
+// shouldIncludeFile checks if a file should be included based on configuration.
+// entry may be nil, in which case the size (only needed when MinSizeMB > 0) is
+// read through the scanner's filesystem.
+func (s *Scanner) shouldIncludeFile(path string, entry os.DirEntry) bool {
+	if !s.passesNameRules(path) {
+		return false
+	}
+	if s.config.MinSizeMB <= 0 {
+		return true
 	}
 
-	// Check minimum file size
-	if s.config.MinSizeMB > 0 {
-		var size int64
-		if entry != nil {
-			info, err := entry.Info()
-			if err == nil {
-				size = info.Size()
-			}
-		} else {
-			info, err := s.fs.Stat(path)
-			if err == nil {
-				size = info.Size()
-			}
+	var size int64
+	if entry != nil {
+		if info, err := entry.Info(); err == nil {
+			size = info.Size()
 		}
-
-		minBytes := int64(s.config.MinSizeMB) * 1024 * 1024
-		if size < minBytes {
-			return false
-		}
+	} else if info, err := s.fs.Stat(path); err == nil {
+		size = info.Size()
 	}
-
-	return true
+	return s.passesSize(size)
 }
 
 // Filter filters a list of files based on configuration

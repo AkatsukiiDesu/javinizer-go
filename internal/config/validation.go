@@ -469,6 +469,13 @@ func validateConfigStructure(cfg *Config) error {
 	if err := ValidateOfflineNameSync(cfg.Metadata.ActressDatabase); err != nil {
 		return err
 	}
+
+	switch strings.ToLower(strings.TrimSpace(cfg.Output.Operation.LinkMode)) {
+	case "", "auto", "hard", "soft", "none", "copy":
+	default:
+		return fmt.Errorf("output.link_mode must be one of: auto, hard, soft, none, copy (got %q)", cfg.Output.Operation.LinkMode)
+	}
+
 	if err := ValidateScraperOverrides(cfg); err != nil {
 		return err
 	}

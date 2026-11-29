@@ -7,11 +7,12 @@ type Config struct {
 	Extensions      []string
 	MinSizeMB       int
 	ExcludePatterns []string
+	ExcludeDirs     []string // directory-name globs pruned during recursive scans
 }
 
 // ConfigFromAppConfig extracts Scanner-relevant fields from the application config.
 //
-// Config-bridge reads: cfg.Matching.Extensions, cfg.Matching.MinSizeMB, cfg.Matching.ExcludePatterns
+// Config-bridge reads: cfg.Matching.Extensions, cfg.Matching.MinSizeMB, cfg.Matching.ExcludePatterns, cfg.Matching.ExcludeDirs
 func ConfigFromAppConfig(cfg *config.Config) *Config {
 	if cfg == nil {
 		return nil
@@ -20,5 +21,6 @@ func ConfigFromAppConfig(cfg *config.Config) *Config {
 		Extensions:      cfg.Matching.Extensions,
 		MinSizeMB:       cfg.Matching.MinSizeMB,
 		ExcludePatterns: cfg.Matching.ExcludePatterns,
+		ExcludeDirs:     cfg.Matching.ExcludeDirs,
 	}
 }

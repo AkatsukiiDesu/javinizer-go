@@ -82,7 +82,7 @@ javinizer tui /source \
 -r, --recursive          # Scan subdirectories recursively (default true)
 -m, --move               # Move files instead of copying
 -n, --dry-run            # Preview operations without making changes
-    --link-mode string   # Link mode for copy operations: none, hard, soft (default "none")
+    --link-mode string   # Link mode for copy operations: auto, hard, soft, none (default: output.link_mode, "auto")
     --extrafanart        # Download extrafanart (screenshots)
 -p, --scrapers strings   # Scraper priority (comma-separated)
     --update-mode        # Update mode: merge metadata with existing NFO and skip file organization
@@ -112,9 +112,12 @@ When `--preset` is set it overrides `--scalar-strategy` and `--array-strategy`. 
 
 | Value | Behavior |
 |-------|----------|
-| `none` (default) | Copy files normally |
-| `hard` | Create hard links in the destination instead of copying |
+| `auto` (default) | Create a hard link when possible (instant, no extra disk space); fall back to a normal copy when source and destination are on different volumes or the filesystem has no hard-link support |
+| `hard` | Always create hard links; fails if the destination cannot hold one |
 | `soft` | Create symbolic links in the destination instead of copying |
+| `none` (or `copy`) | Always copy the file data |
+
+When `--link-mode` is omitted, the `output.link_mode` setting in `config.yaml` applies (default `auto`). A hard-linked file shares its data with the original, so editing or re-tagging one edits both; deleting either name leaves the other intact. Use `--link-mode none` (or `output.link_mode: none`) if you want fully independent copies.
 
 Link mode is mutually exclusive with move mode. The TUI rejects the combination at startup — whether move mode comes from the `--move` flag or from `move_files: true` in `config.yaml` — but the two paths report it differently. When `--move` is set, startup fails with `--link-mode can only be used when --move is disabled`; when move mode comes only from `move_files: true` in `config.yaml` (with no `--move` flag), startup fails with `--link-mode can only be used when move mode is disabled (move_files is false and --move is not set)`. The Settings view likewise refuses to enable the Move Files toggle while link mode is active.
 

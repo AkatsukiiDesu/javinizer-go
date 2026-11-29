@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
 
 	"github.com/javinizer/javinizer-go/internal/config"
 	"github.com/javinizer/javinizer-go/internal/fsutil"
+	"github.com/javinizer/javinizer-go/internal/logging"
 	"github.com/javinizer/javinizer-go/internal/models"
 	"github.com/javinizer/javinizer-go/internal/template"
 	"github.com/spf13/afero"
@@ -305,7 +305,7 @@ func mapNoReplaceRefusal(err error, dst string) error {
 // ErrPublishCollision) unwrap-reachable for mapNoReplaceRefusal and the
 // caller's seat classifiers.
 func mapLinkInstallError(err error) error {
-	if errors.Is(err, syscall.EXDEV) {
+	if isCrossVolumeLinkError(err) {
 		return fmt.Errorf("failed to create hard link (source and destination must be on the same filesystem): %w", err)
 	}
 	if errors.Is(err, os.ErrPermission) {
@@ -655,7 +655,7 @@ func (s *organizeStrategy) Execute(plan *OrganizePlan) (*OrganizeResult, error) 
 			// Remove an existing target ONLY for an authorized replacement of a
 			// REGULAR FILE — symlinks, directories, and everything else at the
 			// destination are always refused (#224). Gated on IsRegular.
-			if plan.LinkMode != LinkModeNone && !dstLexicalSelf && plan.overwriteAuthorized {
+			if !plan.LinkMode.IsCopy() && !dstLexicalSelf && plan.overwriteAuthorized {
 				var linfo os.FileInfo
 				var lerr error
 				if lst, ok := s.fs.(afero.Lstater); ok {
@@ -713,12 +713,19 @@ func (s *organizeStrategy) Execute(plan *OrganizePlan) (*OrganizeResult, error) 
 				overwroteOccupiedDest = linkInstallOccupant
 			}
 
-			if dstLexicalSelf || (dstSameInode && !plan.overwriteAuthorized && plan.LinkMode == LinkModeHard) {
+			if dstLexicalSelf || (dstSameInode && !plan.overwriteAuthorized && (plan.LinkMode == LinkModeHard || plan.LinkMode == LinkModeAuto)) {
 				return nil // self-path or already-satisfied hardlink output — idempotent
 			}
 
-			switch plan.LinkMode {
-			case LinkModeHard:
+			// "auto" is hard-link-first: it runs the SAME install as the explicit hard
+			// mode (including the verified-source-proof path) and, only when the
+			// destination cannot hold a hard link of the source, re-enters this switch
+			// as a plain copy (see autoLinkFallsBack). The loop therefore runs at most
+			// twice.
+			linkMode := plan.LinkMode
+			for {
+			switch linkMode {
+			case LinkModeHard, LinkModeAuto:
 				// A caller-bound admission proof routes the install through the
 				// verified twin (codex P1, PRRT_kwDORn9KaM6nEnUw): link(2)
 				// resolves the source BY NAME, so the composite re-proves the
@@ -736,12 +743,22 @@ func (s *organizeStrategy) Execute(plan *OrganizePlan) (*OrganizeResult, error) 
 				if plan.verifiedSourceProof != nil {
 					linked, linkErr := fsutil.LinkFileNoReplaceVerifiedInstall(s.fs, plan.SourcePath, plan.TargetPath, s.linker.hardlink, plan.verifiedSourceProof)
 					if linkErr != nil {
+						if autoLinkFallsBack(linkMode, linkErr) {
+							logging.Debugf("organizer: hard link %s -> %s unavailable (%v), copying instead", plan.SourcePath, plan.TargetPath, linkErr)
+							linkMode = LinkModeCopy
+							continue
+						}
 						return mapNoReplaceRefusal(mapLinkInstallError(linkErr), plan.TargetPath)
 					}
 					installedIdentity = linked
 					return nil
 				}
 				if err := s.linker.hardlink(plan.SourcePath, plan.TargetPath); err != nil {
+					if autoLinkFallsBack(linkMode, err) {
+						logging.Debugf("organizer: hard link %s -> %s unavailable (%v), copying instead", plan.SourcePath, plan.TargetPath, err)
+						linkMode = LinkModeCopy
+						continue
+					}
 					return mapLinkInstallError(err)
 				}
 				// Authorized link install delivered: a foreign occupant's bytes
@@ -841,6 +858,7 @@ func (s *organizeStrategy) Execute(plan *OrganizePlan) (*OrganizeResult, error) 
 				overwroteOccupiedDest = destReplaced
 			}
 			return nil
+			}
 		})
 	})
 	if err != nil {

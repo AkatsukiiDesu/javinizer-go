@@ -1,6 +1,8 @@
 package organizer
 
 import (
+	"strings"
+
 	"github.com/javinizer/javinizer-go/internal/config"
 	"github.com/javinizer/javinizer-go/internal/nfo"
 	"github.com/javinizer/javinizer-go/internal/operationmode"
@@ -25,6 +27,7 @@ type Config struct {
 	OperationMode     operationmode.OperationMode
 	RenameFile        bool
 	AllowRevert       bool
+	DefaultLinkMode   LinkMode // Applied when a command leaves LinkMode unset and is not moving files (zero value = plain copy)
 	FirstNameOrder    bool // true = FirstName LastName, false = LastName FirstName
 	ActressLanguageJA bool // true = prefer JapaneseName over First/Last for <ACTORS>/<ACTRESS> (mirrors nfo.actress_language_ja)
 	UseCreditedName   bool
@@ -52,13 +55,14 @@ type Config struct {
 // cfg.Output.MediaFormat.ScreenshotFormat, cfg.Output.MediaFormat.ScreenshotFolder, cfg.Output.MediaFormat.ScreenshotPadding,
 // cfg.Output.MediaFormat.ActressFolder, cfg.Output.MediaFormat.ActressFormat,
 // cfg.Output.Operation.MoveSubtitles, cfg.Output.Operation.SubtitleExtensions,
-// cfg.Metadata.NFO.Feature.UseCreditedName
+// cfg.Output.Operation.LinkMode, cfg.Metadata.NFO.Feature.UseCreditedName
 // (Fields FirstNameOrder, GroupActress, GroupActressName are read via nameCfg — see NFONameConfigFromAppConfig)
 func ConfigFromAppConfig(cfg *config.Config, nameCfg nfo.NFONameConfig) *Config {
 	if cfg == nil {
 		return nil
 	}
 	return &Config{
+		DefaultLinkMode:   defaultLinkModeFromConfig(cfg.Output.Operation.LinkMode),
 		FolderFormat:      cfg.Output.Template.FolderFormat,
 		FileFormat:        cfg.Output.Template.FileFormat,
 		SubfolderFormat:   cfg.Output.Template.SubfolderFormat,
@@ -101,4 +105,18 @@ func (c *Config) templateRenderOptions() template.RenderOptions {
 	opts.ActressLanguageJa = c.ActressLanguageJA
 	opts.ActressDelimiter = c.ActressDelimiter
 	return opts
+}
+
+// defaultLinkModeFromConfig maps output.link_mode to a LinkMode. An empty value
+// (older configs) selects auto; an unparsable value was already rejected by
+// config validation and degrades to the safe plain copy here.
+func defaultLinkModeFromConfig(raw string) LinkMode {
+	if strings.TrimSpace(raw) == "" {
+		return LinkModeAuto
+	}
+	mode, err := ParseLinkMode(raw)
+	if err != nil {
+		return LinkModeCopy
+	}
+	return mode
 }
