@@ -470,6 +470,12 @@ func validateConfigStructure(cfg *Config) error {
 		return err
 	}
 
+	for _, tag := range cfg.Metadata.NFO.Extra.FilenameTags {
+		if strings.TrimSpace(tag) == "" {
+			return fmt.Errorf("metadata.nfo.filename_tags must not contain empty entries")
+		}
+	}
+
 	for _, tag := range cfg.Output.Operation.ReplaceExistingTags {
 		if strings.TrimSpace(tag) == "" {
 			return fmt.Errorf("output.replace_existing_tags must not contain empty entries")

@@ -2167,6 +2167,10 @@ definitions:
         type: boolean
       display_title:
         type: string
+      filename_tags:
+        items:
+          type: string
+        type: array
       filename_template:
         type: string
       first_name_order:

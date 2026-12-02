@@ -2132,6 +2132,8 @@
   "settings_nfo_enable_label": "NFO 生成を有効化",
   "settings_nfo_fanart_desc": "NFO にファンアート/カバー画像参照を含める",
   "settings_nfo_fanart_label": "ファンアートを含める",
+  "settings_nfo_filename_tags_desc": "カンマ区切りのタグ (例: LTX)。元のファイル名にこのタグが単語として含まれる場合のみ (ABC-123-LTX.mp4 ならタグ LTX)、その作品のNFOにタグが追加されます。Jellyfin などのメディアサーバーで絞り込みに使えます。大文字小文字は区別せず、ここに入力した表記のまま書き込まれます。空欄で無効。",
+  "settings_nfo_filename_tags_label": "ファイル名タグ",
   "settings_nfo_filename_template_desc": "NFO ファイル名用テンプレート",
   "settings_nfo_filename_template_label": "ファイル名テンプレート",
   "settings_nfo_first_name_order_desc": "女優名を名前先行順 (西洋式) で使用",

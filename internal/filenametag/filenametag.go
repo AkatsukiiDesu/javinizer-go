@@ -1,4 +1,7 @@
-package videocollision
+// Package filenametag matches configured tags against a video file's own name.
+// It is shared by output.replace_existing_tags and metadata.nfo.filename_tags.
+//
+package filenametag
 
 import (
 	"path/filepath"
@@ -43,4 +46,24 @@ func CarriesTag(fileName string, tags []string) bool {
 	}
 	name := filepath.Base(fileName)
 	return re.MatchString(strings.TrimSuffix(name, filepath.Ext(name)))
+}
+
+// MatchingTags returns the configured tags (in their configured spelling, in
+// configured order, without duplicates) that fileName carries as whole words. It
+// applies exactly the CarriesTag rules to each tag individually, so a file named
+// ABC-123-LTX.mp4 with tags [LTX, Uncut] yields [LTX].
+func MatchingTags(fileName string, tags []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, tag := range tags {
+		tag = strings.TrimSpace(tag)
+		if tag == "" || seen[strings.ToLower(tag)] {
+			continue
+		}
+		if CarriesTag(fileName, []string{tag}) {
+			seen[strings.ToLower(tag)] = true
+			out = append(out, tag)
+		}
+	}
+	return out
 }

@@ -45,6 +45,7 @@ func (c *Config) Clone() *Config {
 	// Deep-copy NFO slice fields
 	cp.Metadata.NFO.Extra.Tag = cloneStringSlice(c.Metadata.NFO.Extra.Tag)
 	cp.Metadata.NFO.Extra.Credits = cloneStringSlice(c.Metadata.NFO.Extra.Credits)
+	cp.Metadata.NFO.Extra.FilenameTags = cloneStringSlice(c.Metadata.NFO.Extra.FilenameTags)
 
 	// Deep-copy Matching slice fields
 	cp.Matching.Extensions = cloneStringSlice(c.Matching.Extensions)

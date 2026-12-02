@@ -371,6 +371,7 @@ type NFOFormatConfig struct {
 type NFOExtraConfig struct {
 	Tag     []string `yaml:"tag" json:"tag"`
 	Credits []string `yaml:"credits" json:"credits"`
+	FilenameTags []string `yaml:"filename_tags" json:"filename_tags"` // Tags added to a movie's NFO when its source filename carries them
 }
 
 // NFOConfig holds NFO generation settings, composed of feature toggles,

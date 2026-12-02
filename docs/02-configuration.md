@@ -611,6 +611,7 @@ metadata:
     include_actress_images: true     # Include actress image URLs in NFO actor thumbs
     rating_source: r18dev            # Rating source identifier
     tag: []                          # Additional custom tags
+    filename_tags: []                # Tags added when the source filename carries them (e.g. [LTX])
     tagline: ""                      # Custom tagline template
     credits: []                      # Additional credits
 ```
@@ -666,6 +667,10 @@ metadata:
       - "JAV"
       - "Japanese"
 ```
+
+**filename_tags**: Opt-in, default empty. Tags written to a movie's NFO **only when its source filename carries them as a whole word** — for example `filename_tags: [LTX]` turns `ABC-123-LTX.mp4` into an NFO containing `<tag>LTX</tag>`, so a media server such as Jellyfin can filter on that tag. Matching is case-insensitive and whole-word (`ABC-123LTX` and `ULTXA-123` do not match); the tag is written exactly as you spelled it here.
+
+The decision uses the file's name *as it was found*, before organize renames it, and only the file's own name counts (not its folder). The tags are added to the movie's other tags and de-duplicated. Because merging an existing NFO keeps its existing tags, an `LTX` tag already in an NFO stays if a plain release of the same title is organized later. Independent of `output.replace_existing_tags`, so you can tag without replacing or the reverse. Works from both the WebUI and the CLI. Also available in the WebUI under Settings → NFO ("Filename tags").
 
 **tagline**: Custom tagline template. Supports template tags (see [Template System](./04-template-system.md)); static text without tags is written as-is. Render or validation errors drop the tagline (with a warning) instead of failing NFO generation; context cancellation still aborts NFO generation.
 

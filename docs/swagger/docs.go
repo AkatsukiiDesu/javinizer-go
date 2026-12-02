@@ -7968,6 +7968,12 @@ const docTemplate = `{
                 "display_title": {
                     "type": "string"
                 },
+                "filename_tags": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "filename_template": {
                     "type": "string"
                 },

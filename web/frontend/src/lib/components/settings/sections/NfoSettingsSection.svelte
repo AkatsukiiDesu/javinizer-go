@@ -253,6 +253,20 @@
 				}}
 			/>
 
+			<FormTextInput
+				label={m.settings_nfo_filename_tags_label()}
+				description={m.settings_nfo_filename_tags_desc()}
+				value={config.metadata.nfo?.filename_tags?.join(', ') ?? ''}
+				placeholder="LTX"
+				onchange={(val) => {
+					if (!config.metadata.nfo) config.metadata.nfo = {};
+					config.metadata.nfo.filename_tags = val
+						.split(',')
+						.map((s) => s.trim())
+						.filter((s) => s.length > 0);
+				}}
+			/>
+
 			<FormTemplateInput
 				label={m.settings_nfo_tagline_template_label()}
 				description={m.settings_nfo_tagline_template_desc()}

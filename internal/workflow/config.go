@@ -65,4 +65,7 @@ type PreviewConfig struct {
 type ApplyConfig struct {
 	NFONameCfg   nfo.NFONameConfig
 	DisplayTitle string
+	// FilenameTags (metadata.nfo.filename_tags) are written to a movie's NFO as
+	// tags when the SOURCE filename carries them as whole words.
+	FilenameTags []string
 }

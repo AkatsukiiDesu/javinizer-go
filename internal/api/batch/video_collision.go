@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/javinizer/javinizer-go/internal/api/contracts"
 	"github.com/javinizer/javinizer-go/internal/api/core"
+	"github.com/javinizer/javinizer-go/internal/filenametag"
 	"github.com/javinizer/javinizer-go/internal/fsutil"
 	"github.com/javinizer/javinizer-go/internal/models"
 	"github.com/javinizer/javinizer-go/internal/videocollision"
@@ -47,7 +48,7 @@ func autoReplaceDecision(source string, item videocollision.Collision, tags []st
 	if len(tags) == 0 || item.Kind != videoCollisionKindFile || item.ReviewToken == "" || item.SelectedSource != "" {
 		return videocollision.Decision{}, false
 	}
-	if !videocollision.CarriesTag(source, tags) {
+	if !filenametag.CarriesTag(source, tags) {
 		return videocollision.Decision{}, false
 	}
 	return videocollision.Decision{

@@ -320,6 +320,7 @@ func buildOrchestratorConfigs(cfg *config.Config, dcs domainConfigs, fs afero.Fs
 	applyCfg := ApplyConfig{
 		NFONameCfg:   dcs.nfoNameCfg,
 		DisplayTitle: cfg.Metadata.NFO.Format.DisplayTitle,
+		FilenameTags: cfg.Metadata.NFO.Extra.FilenameTags,
 	}
 	return previewCfg, applyCfg
 }

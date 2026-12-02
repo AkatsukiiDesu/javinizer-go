@@ -2159,6 +2159,8 @@
   "settings_nfo_enable_label": "Enable NFO generation",
   "settings_nfo_fanart_desc": "Include fanart/cover image reference in NFO",
   "settings_nfo_fanart_label": "Include fanart",
+  "settings_nfo_filename_tags_desc": "Comma-separated tags, for example LTX. A tag is added to a movie's NFO only when the source filename carries it as a whole word (ABC-123-LTX.mp4 adds the tag LTX), so media servers such as Jellyfin can filter on it. Case-insensitive; the tag is written exactly as spelled here. Leave empty to turn this off.",
+  "settings_nfo_filename_tags_label": "Filename tags",
   "settings_nfo_filename_template_desc": "Template for NFO filenames",
   "settings_nfo_filename_template_label": "Filename template",
   "settings_nfo_first_name_order_desc": "Use first-name-first order for actress names (Western style)",

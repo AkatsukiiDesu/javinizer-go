@@ -2132,6 +2132,8 @@
   "settings_nfo_enable_label": "启用 NFO 生成",
   "settings_nfo_fanart_desc": "在 NFO 中包含背景图/封面图片引用",
   "settings_nfo_fanart_label": "包含背景图",
+  "settings_nfo_filename_tags_desc": "以逗号分隔的标签，例如 LTX。仅当源文件名中包含该标签（作为独立单词）时（ABC-123-LTX.mp4 会添加标签 LTX），才会将其添加到该影片的 NFO 中，方便 Jellyfin 等媒体服务器按此筛选。不区分大小写；标签按此处的写法原样写入。留空则关闭此功能。",
+  "settings_nfo_filename_tags_label": "文件名标签",
   "settings_nfo_filename_template_desc": "NFO 文件名的模板",
   "settings_nfo_filename_template_label": "文件名模板",
   "settings_nfo_first_name_order_desc": "为女优名称使用名在前的顺序（西方风格）",

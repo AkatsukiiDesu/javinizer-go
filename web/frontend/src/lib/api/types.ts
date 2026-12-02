@@ -1200,6 +1200,7 @@ export interface NFOConfig {
 	include_actress_images?: boolean;
 	rating_source?: string;
 	tag?: string[];
+	filename_tags?: string[];
 	tagline?: string;
 	credits?: string[];
 }

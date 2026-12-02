@@ -10,6 +10,7 @@ import (
 
 	"github.com/javinizer/javinizer-go/internal/database"
 	"github.com/javinizer/javinizer-go/internal/downloader"
+	"github.com/javinizer/javinizer-go/internal/filenametag"
 	"github.com/javinizer/javinizer-go/internal/logging"
 	"github.com/javinizer/javinizer-go/internal/models"
 	"github.com/javinizer/javinizer-go/internal/nfo"
@@ -768,6 +769,15 @@ func (o *applyOrchImpl) stepNFO(ctx context.Context, cmd ApplyCmd, state *applyP
 		}
 	}
 
+	// Filename-derived tags (metadata.nfo.filename_tags): decided from the SOURCE
+	// filename — organize may rename the file, so the organized name no longer
+	// carries tags like LTX. Added as verbatim caller tags next to database tags.
+	sourceName := cmd.Match.Name
+	if sourceName == "" {
+		sourceName = cmd.Match.Path
+	}
+	movieTags = appendMissingTags(movieTags, filenametag.MatchingTags(sourceName, o.applyCfg.FilenameTags))
+
 	nameCfg := o.applyCfg.NFONameCfg
 	nameCfg.IsMultiPart = cmd.Match.IsMultiPart
 	nameCfg.PartSuffix = partSuffix
@@ -795,6 +805,21 @@ func (o *applyOrchImpl) stepNFO(ctx context.Context, cmd ApplyCmd, state *applyP
 		steps.NFOGenerated = true
 	}
 	return nil
+}
+
+// appendMissingTags appends each extra tag not already present (case-insensitive).
+func appendMissingTags(tags, extra []string) []string {
+	have := make(map[string]bool, len(tags))
+	for _, t := range tags {
+		have[strings.ToLower(t)] = true
+	}
+	for _, t := range extra {
+		if !have[strings.ToLower(t)] {
+			have[strings.ToLower(t)] = true
+			tags = append(tags, t)
+		}
+	}
+	return tags
 }
 
 // applyPipelineState holds mutable state shared across the apply pipeline steps.

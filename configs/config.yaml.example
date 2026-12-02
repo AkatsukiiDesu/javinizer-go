@@ -399,6 +399,10 @@ metadata:
         include_actress_images: true  # Include actress image URLs in NFO actor thumbs
         rating_source: r18dev
         tag: []
+        # Tags added to a movie's NFO only when its SOURCE filename carries them as a whole word
+        # (ABC-123-LTX.mp4 -> <tag>LTX</tag>), so media servers such as Jellyfin can filter on them.
+        # Matching is case-insensitive; the tag is written exactly as spelled here. Empty = off.
+        filename_tags: []
         tagline: ""
         credits: []
 file_matching:
