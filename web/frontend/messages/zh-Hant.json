@@ -2032,6 +2032,8 @@
   "settings_file_ops_no_folder_format": "未設定資料夾命名範本 — 當目的地與來源路徑相同時，檔案將只會原地重新命名。",
   "settings_file_ops_rename_file_desc": "依檔案命名範本重新命名影片檔案",
   "settings_file_ops_rename_file_label": "重新命名檔案",
+  "settings_file_ops_replace_tags_desc": "以逗號分隔的檔名標籤，例如 LTX。當正在整理的檔名包含其中某個標籤（作為獨立單字，如 ABC-123-LTX.mp4），且目的地已存在檔案（ABC-123.mp4）時，會自動取代，採用與在影片目的地審查中選擇「取代」相同的經驗證取代；被取代的影片會記入日誌，可透過復原還原。沒有標籤的檔案絕不會被自動取代。留空則關閉此功能。",
+  "settings_file_ops_replace_tags_label": "帶標籤的檔案取代現有檔案",
   "settings_file_ops_revert_subsection": "還原",
   "settings_file_ops_subtitle_ext_desc": "以逗號分隔的要隨影片移動的字幕副檔名清單",
   "settings_file_ops_subtitle_ext_label": "字幕副檔名",

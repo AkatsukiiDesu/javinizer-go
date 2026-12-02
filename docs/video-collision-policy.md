@@ -8,7 +8,7 @@ Video collisions are separate from NFO merging and artwork replacement. The pers
 | `skip` | Leave both videos intact and skip that selected file's entire Apply, including NFO and artwork. This is a non-error outcome, not an installation. |
 | `replace` | Replace only an explicitly reviewed regular video, using the server's signed review receipt. A bulk policy alone never authorizes replacement. |
 
-There is no Keep Both, automatic suffix naming, or automatic quality selection. Equal bytes in two independent files still require a decision. The same physical file, including a proven hardlink or case alias, is a video no-op; requested metadata work may still run.
+There is no Keep Both, automatic suffix naming, or automatic quality selection. The one opt-in exception is `output.replace_existing_tags`: files whose own name carries a configured tag (for example `ABC-123-LTX.mp4`) are replaced through this same reviewed `replace` path without a manual click — see [Replacing an existing video with a tagged release](02-configuration.md#replacing-an-existing-video-with-a-tagged-release). It is off by default, never applies to untagged files, and an explicit decision always wins. Equal bytes in two independent files still require a decision. The same physical file, including a proven hardlink or case alias, is a video no-op; requested metadata work may still run.
 
 ## Web Review
 

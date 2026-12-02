@@ -27,6 +27,37 @@ const (
 
 type videoCollisionReport = contracts.VideoCollisionReviewResponse
 
+// configuredReplaceTags returns output.replace_existing_tags from the live config.
+func configuredReplaceTags(snap *core.RuntimeSnapshot) []string {
+	cfg := snap.RT().Deps().CoreDeps.GetConfig()
+	if cfg == nil {
+		return nil
+	}
+	return cfg.Output.Operation.ReplaceExistingTags
+}
+
+// autoReplaceDecision returns the Replace decision the server issues on its own
+// for a collision that qualifies under output.replace_existing_tags: the source
+// file's own name carries a configured tag, and the destination is an occupied
+// regular file the server could fingerprint (item.Kind "file" with a review
+// token). Anything else — an untagged file, a directory or symlink, an object
+// whose identity cannot be proven, a new or same-file destination — returns false
+// and is left for a person to decide exactly as before.
+func autoReplaceDecision(source string, item videocollision.Collision, tags []string) (videocollision.Decision, bool) {
+	if len(tags) == 0 || item.Kind != videoCollisionKindFile || item.ReviewToken == "" || item.SelectedSource != "" {
+		return videocollision.Decision{}, false
+	}
+	if !videocollision.CarriesTag(source, tags) {
+		return videocollision.Decision{}, false
+	}
+	return videocollision.Decision{
+		Source:      source,
+		Destination: item.Destination,
+		Policy:      videocollision.Replace,
+		ReviewToken: item.ReviewToken,
+	}, true
+}
+
 func reviewVideoCollisions(ctx context.Context, snap *core.RuntimeSnapshot, job worker.BatchJobInterface, cfg worker.ApplyPhaseConfig) (*videoCollisionReport, error) {
 	report := &videoCollisionReport{Items: []videocollision.Collision{}}
 	if cfg.OrganizeOptions.Skip {
@@ -61,6 +92,7 @@ func reviewVideoCollisions(ctx context.Context, snap *core.RuntimeSnapshot, job 
 	}
 	sort.Strings(paths)
 	claimed := map[string]string{}
+	replaceTags := configuredReplaceTags(snap)
 	for _, path := range paths {
 		result := status.Results[path]
 		_, hasDecision := cfg.OrganizeOptions.VideoCollisionDecisions[filepath.Clean(path)]
@@ -96,6 +128,16 @@ func reviewVideoCollisions(ctx context.Context, snap *core.RuntimeSnapshot, job 
 			}
 		}
 		decision, explicit := cfg.OrganizeOptions.VideoCollisionDecisions[filepath.Clean(path)]
+		if !explicit {
+			if auto, ok := autoReplaceDecision(path, item, replaceTags); ok && cfg.OrganizeOptions.VideoCollisionDecisions != nil {
+				// Same signed, snapshot-bound decision a person would submit by
+				// choosing "Replace reviewed video": every verification, journaled
+				// backup and Undo guarantee of the reviewed path still applies.
+				cfg.OrganizeOptions.VideoCollisionDecisions[filepath.Clean(path)] = auto
+				decision, explicit = auto, true
+				item.AutoPolicy = videocollision.Replace
+			}
+		}
 		policy := cfg.OrganizeOptions.VideoCollisionPolicy
 		if explicit {
 			policy = decision.Policy

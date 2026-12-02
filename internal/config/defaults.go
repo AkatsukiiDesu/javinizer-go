@@ -260,6 +260,7 @@ func defaultOutputConfig() OutputConfig {
 			MoveFiles:               false,
 			LinkMode:                "auto", // Hard link when possible (no data copied), fall back to copy
 			SubtitleExtensions:      []string{".srt", ".ass", ".ssa", ".smi", ".vtt"},
+			ReplaceExistingTags:     []string{}, // Opt-in: e.g. ["LTX"] lets tagged releases replace an existing file
 		},
 		MediaFormat: OutputMediaFormatConfig{
 			PosterFormat:       "<ID><IF:MULTIPART>-pt<PART></IF>-poster.jpg",

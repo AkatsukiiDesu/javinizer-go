@@ -2032,6 +2032,8 @@
   "settings_file_ops_no_folder_format": "未设置文件夹命名模板 — 当目标与源路径相同时，文件将仅在原地重命名。",
   "settings_file_ops_rename_file_desc": "根据文件命名模板重命名视频文件",
   "settings_file_ops_rename_file_label": "重命名文件",
+  "settings_file_ops_replace_tags_desc": "以逗号分隔的文件名标签，例如 LTX。当正在整理的文件名中包含其中某个标签（作为独立单词，如 ABC-123-LTX.mp4），且目标位置已存在文件（ABC-123.mp4）时，会自动替换，采用与在视频目标审核中选择“替换”相同的经验证替换；被替换的视频会写入日志，可通过撤销恢复。没有标签的文件绝不会被自动替换。留空则关闭此功能。",
+  "settings_file_ops_replace_tags_label": "带标签的文件替换现有文件",
   "settings_file_ops_revert_subsection": "还原",
   "settings_file_ops_subtitle_ext_desc": "要随视频一起移动的字幕文件扩展名的逗号分隔列表",
   "settings_file_ops_subtitle_ext_label": "字幕扩展名",

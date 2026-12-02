@@ -131,6 +131,7 @@ export interface VideoCollision {
 	destination_size: number;
 	kind: string;
 	review_token?: string;
+	auto_policy?: 'fail' | 'skip' | 'replace';
 }
 export interface VideoCollisionReport {
 	items: VideoCollision[];
@@ -1336,6 +1337,7 @@ export interface OutputConfig {
 	operation_mode: OperationMode;
 	rename_file: boolean;
 	link_mode?: LinkMode;
+	replace_existing_tags?: string[];
 	allow_revert: boolean;
 	group_actress: boolean;
 	group_actress_min?: number;

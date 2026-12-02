@@ -754,6 +754,25 @@ output:
   download_actress: false
 ```
 
+### Replacing an existing video with a tagged release
+
+```yaml
+output:
+  replace_existing_tags: [LTX]   # default: [] (off)
+```
+
+By default, when a video would land on a path that already holds a video, Apply stops and asks you to decide in **Video destination review** (see [Existing video destinations](video-collision-policy.md)). `replace_existing_tags` is an opt-in shortcut for releases you always prefer over what is already in the library — for example an uncensored `LTX` release of a title you already have.
+
+When the **file being organized** has one of these tags as a whole word in its own name (`ABC-123-LTX.mp4`, `ABC-123 LTX.mp4`, `[LTX] ABC-123.mp4`; case-insensitive) and a video already sits at its destination (`ABC-123.mp4`), the collision is resolved as **Replace** automatically. The tag does not appear in the organized name unless your templates add it.
+
+- **It is the normal reviewed Replace, decided for you.** The server issues the same signed, snapshot-bound decision a person would submit, so every safety check still runs: the destination must be a regular file whose identity can be proven, it is verified under destination coordination, the displaced video is journaled as an owned backup, and **Undo restores it**. Replacement still requires the durable operation history that Replace always needs.
+- **Only tagged files.** A plain `ABC-123.mp4` is never replaced automatically and can never replace an existing `ABC-123-LTX` release; it still needs a decision as before.
+- **Only whole words.** `LTX` does not match `ABC-123LTX` or `ULTXA-123`. Folder names are ignored; only the file's own name counts.
+- **You can still override per file.** In Video destination review a tagged collision is shown pre-set to "Replace reviewed video"; choosing Skip or Unresolved for it is respected and the tag does nothing for that file.
+- **WebUI / API Apply only.** The CLI's `sort` is unaffected — it keeps its own `--force-update` behavior.
+- If a plain and a tagged copy of the same title are in the **same batch**, the usual rule that two selected files cannot both claim one destination applies; organize the tagged release on its own (or after the plain one has landed) to make it win.
+- Also available in the WebUI under Settings → File Operations ("Replace existing file for tags").
+
 ### Undo and transaction backups
 
 ```yaml
@@ -1547,6 +1566,8 @@ output:
   # How files are placed when move_files is false: auto (default: hard link when possible,
   # otherwise copy), hard, soft, or none/copy (always copy). Overridden by --link-mode / API link_mode.
   link_mode: auto
+  # Filename tags whose files REPLACE an existing destination file (default: none). See below.
+  replace_existing_tags: []
   rename_file: true
   group_actress: false
   # group_actress_name: "@Group"

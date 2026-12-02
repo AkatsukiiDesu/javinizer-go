@@ -41,7 +41,7 @@
 							<div class="break-all">→ {item.destination} <span class="text-muted-foreground">({size(item.destination_size)})</span></div>
 							<div class="text-amber-700 dark:text-amber-400">{item.kind}</div>
 						</div>
-						<select class="rounded border border-border bg-background px-2 py-2 text-sm" aria-label={m.review_video_decision({path:item.source})} disabled={pending} value={decisions[item.selected_source ?? item.source]?.policy ?? 'fail'} onchange={(event) => onDecide(item, event.currentTarget.value as 'fail' | 'skip' | 'replace')}>
+						<select class="rounded border border-border bg-background px-2 py-2 text-sm" aria-label={m.review_video_decision({path:item.source})} disabled={pending} value={decisions[item.selected_source ?? item.source]?.policy ?? item.auto_policy ?? 'fail'} onchange={(event) => onDecide(item, event.currentTarget.value as 'fail' | 'skip' | 'replace')}>
 							<option value="fail">{m.review_video_unresolved()}</option>
 							<option value="skip">{m.review_video_skip()}</option>
 							{#if item.review_token && !item.selected_source && (item.kind === 'file' || item.kind === 'stale')}<option value="replace">{m.review_video_replace()}</option>{/if}

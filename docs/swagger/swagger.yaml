@@ -2328,6 +2328,11 @@ definitions:
       rename_file:
         description: 'Rename files using file_format template (default: true)'
         type: boolean
+      replace_existing_tags:
+        description: Filename tags whose files replace an existing file
+        items:
+          type: string
+        type: array
       subtitle_extensions:
         items:
           type: string
@@ -3357,6 +3362,8 @@ definitions:
     type: object
   github_com_javinizer_javinizer-go_internal_videocollision.Collision:
     properties:
+      auto_policy:
+        $ref: '#/definitions/github_com_javinizer_javinizer-go_internal_videocollision.Policy'
       destination:
         type: string
       destination_size:

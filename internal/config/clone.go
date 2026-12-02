@@ -54,6 +54,7 @@ func (c *Config) Clone() *Config {
 	// Deep-copy Output slice fields
 	cp.Output.Template.SubfolderFormat = cloneStringSlice(c.Output.Template.SubfolderFormat)
 	cp.Output.Operation.SubtitleExtensions = cloneStringSlice(c.Output.Operation.SubtitleExtensions)
+	cp.Output.Operation.ReplaceExistingTags = cloneStringSlice(c.Output.Operation.ReplaceExistingTags)
 
 	// Deep-copy Scrapers reference-type fields
 	cp.Scrapers.Priority = cloneStringSlice(c.Scrapers.Priority)

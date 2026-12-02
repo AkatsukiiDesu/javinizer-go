@@ -101,6 +101,19 @@
 		<p class="text-xs text-muted-foreground mt-1">{m.settings_file_ops_link_mode_desc()}</p>
 	</div>
 
+	<FormTextInput
+		label={m.settings_file_ops_replace_tags_label()}
+		description={m.settings_file_ops_replace_tags_desc()}
+		value={config.output.replace_existing_tags?.join(', ') ?? ''}
+		placeholder="LTX"
+		onchange={(val) => {
+			config.output.replace_existing_tags = val
+				.split(',')
+				.map((s) => s.trim())
+				.filter((s) => s.length > 0);
+		}}
+	/>
+
 	<SettingsSubsection title={m.settings_file_ops_revert_subsection()}>
 		<FormToggle
 			label={m.settings_file_ops_allow_revert_label()}

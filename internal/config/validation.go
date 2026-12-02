@@ -470,6 +470,12 @@ func validateConfigStructure(cfg *Config) error {
 		return err
 	}
 
+	for _, tag := range cfg.Output.Operation.ReplaceExistingTags {
+		if strings.TrimSpace(tag) == "" {
+			return fmt.Errorf("output.replace_existing_tags must not contain empty entries")
+		}
+	}
+
 	switch strings.ToLower(strings.TrimSpace(cfg.Output.Operation.LinkMode)) {
 	case "", "auto", "hard", "soft", "none", "copy":
 	default:

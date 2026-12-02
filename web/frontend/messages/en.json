@@ -2059,6 +2059,8 @@
   "settings_file_ops_no_folder_format": "No folder naming template set — when destination matches source path, files will be renamed in place only.",
   "settings_file_ops_rename_file_desc": "Rename video files according to the file naming template",
   "settings_file_ops_rename_file_label": "Rename file",
+  "settings_file_ops_replace_tags_desc": "Comma-separated filename tags, for example LTX. When the file being organized carries one of these tags as a whole word (ABC-123-LTX.mp4) and a file already exists at the destination (ABC-123.mp4), it is replaced automatically using the same verified replacement as choosing Replace in video destination review; the replaced file is journaled so Undo can restore it. Files without a tag are never replaced automatically. Leave empty to turn this off.",
+  "settings_file_ops_replace_tags_label": "Replace existing file for tags",
   "settings_file_ops_revert_subsection": "Revert",
   "settings_file_ops_subtitle_ext_desc": "Comma-separated list of subtitle file extensions to move with videos",
   "settings_file_ops_subtitle_ext_label": "Subtitle extensions",

@@ -8193,6 +8193,13 @@ const docTemplate = `{
                     "description": "Rename files using file_format template (default: true)",
                     "type": "boolean"
                 },
+                "replace_existing_tags": {
+                    "description": "Filename tags whose files replace an existing file",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "subtitle_extensions": {
                     "type": "array",
                     "items": {
@@ -9599,6 +9606,9 @@ const docTemplate = `{
         "github_com_javinizer_javinizer-go_internal_videocollision.Collision": {
             "type": "object",
             "properties": {
+                "auto_policy": {
+                    "$ref": "#/definitions/github_com_javinizer_javinizer-go_internal_videocollision.Policy"
+                },
                 "destination": {
                     "type": "string"
                 },

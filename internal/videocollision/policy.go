@@ -33,7 +33,11 @@ type Decision struct {
 	ReviewToken string `json:"review_token"`
 }
 
-// Collision describes a planned video destination for user review.
+// Collision describes a planned video destination for user review. AutoPolicy is
+// set only when the server resolved the collision itself under
+// output.replace_existing_tags (the source file carries a configured tag), so a
+// review can show it as already decided; it is empty for every collision a person
+// must decide.
 type Collision struct {
 	SelectedSource  string `json:"selected_source,omitempty"`
 	Source          string `json:"source"`
@@ -42,6 +46,7 @@ type Collision struct {
 	DestinationSize int64  `json:"destination_size"`
 	Kind            string `json:"kind"`
 	ReviewToken     string `json:"review_token,omitempty"`
+	AutoPolicy      Policy `json:"auto_policy,omitempty"`
 }
 
 // ConflictError identifies a video collision that requires refreshed review.

@@ -482,6 +482,13 @@ output:
     #   none / copy    - always copy the file data
     # Overridden per run by --link-mode (CLI/TUI) or link_mode (API).
     link_mode: auto
+    # Filename tags whose files automatically REPLACE an existing video at the destination (WebUI Apply).
+    # When the file being organized carries one of these tags as a whole word (ABC-123-LTX.mp4,
+    # [LTX] ABC-123.mp4) and a video already exists at the target (ABC-123.mp4), it is replaced with the
+    # same verified replacement as choosing "Replace" in video destination review (the replaced video is
+    # journaled, so Undo can restore it). Files without a tag are never replaced automatically.
+    # Empty (default) turns this off.
+    replace_existing_tags: []
     rename_file: true
     # Opt-in Undo: retain original-file backups for operations started while enabled.
     # Disabled: clean owned transaction backups after successful completion.

@@ -2032,6 +2032,8 @@
   "settings_file_ops_no_folder_format": "フォルダー命名テンプレートが未設定 — 出力先がソースパスと一致する場合、ファイル名のみその場で変更されます。",
   "settings_file_ops_rename_file_desc": "ファイル命名テンプレートに従い動画ファイルの名前を変更",
   "settings_file_ops_rename_file_label": "ファイル名を変更",
+  "settings_file_ops_replace_tags_desc": "カンマ区切りのファイル名タグ (例: LTX)。整理対象のファイル名にこのタグが単語として含まれ (ABC-123-LTX.mp4)、移動先に既存ファイル (ABC-123.mp4) がある場合、動画保存先レビューで「置換」を選んだ場合と同じ検証付きの置換が自動で行われます。置換された動画はジャーナルに記録され、元に戻す (Undo) で復元できます。タグのないファイルが自動で置換されることはありません。空欄で無効。",
+  "settings_file_ops_replace_tags_label": "タグ付きファイルで既存ファイルを置換",
   "settings_file_ops_revert_subsection": "差し戻し",
   "settings_file_ops_subtitle_ext_desc": "動画と共に移動する字幕ファイル拡張子のコンマ区切りリスト",
   "settings_file_ops_subtitle_ext_label": "字幕拡張子",
