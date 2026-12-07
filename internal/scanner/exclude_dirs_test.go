@@ -2,7 +2,6 @@ package scanner
 
 import (
 	"context"
-	"math/rand"
 	"os"
 	"path/filepath"
 	"sort"
@@ -12,44 +11,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-// The compiled matcher must agree with filepath.Match for every pattern shape,
-// including malformed globs (which never match).
-func TestNameMatcher_AgreesWithFilepathMatch(t *testing.T) {
-	patterns := []string{
-		"*-trailer*", "*-sample*", "@eaDir", "#recycle", ".Trash-*", "*.part", "lost+found",
-		"**x", "*", "a?c", "[abc]*", "[", "*[", `\*`, "pre*", "*suf", "exact", "*mid*dle*", "",
-	}
-	rng := rand.New(rand.NewSource(1))
-	alphabet := []string{"a", "b", "c", "x", "-", ".", "trailer", "sample", "@eaDir", "#recycle", ".Trash-1000", "part", "pre", "suf", "mid", "dle", "exact", "lost+found", "[", "*", "?"}
-	names := []string{"", "x", "abc", "IPX-535.mp4", "IPX-535-trailer.mp4", "movie-sample.mkv", "@eaDir", "#recycle", ".Trash-1000", "a.part", "lost+found", "exact", "prefix", "mysuf"}
-	for i := 0; i < 3000; i++ {
-		n := rng.Intn(5)
-		name := ""
-		for j := 0; j < n; j++ {
-			name += alphabet[rng.Intn(len(alphabet))]
-		}
-		names = append(names, name)
-	}
-
-	for _, p := range patterns {
-		m := newNameMatcher([]string{p})
-		for _, name := range names {
-			want := false
-			if p != "" {
-				ok, err := filepath.Match(p, name)
-				want = err == nil && ok
-			}
-			require.Equal(t, want, m.matches(name), "pattern %q vs name %q", p, name)
-		}
-	}
-}
-
-func TestNameMatcher_EmptyAndNil(t *testing.T) {
-	var nilM *nameMatcher
-	assert.False(t, nilM.matches("anything"))
-	assert.False(t, newNameMatcher(nil).matches("anything"))
-}
 
 func scanNames(t *testing.T, cfg *Config, root string) []string {
 	t.Helper()

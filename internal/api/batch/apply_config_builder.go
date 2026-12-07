@@ -2,6 +2,7 @@ package batch
 
 import (
 	"fmt"
+	"maps"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -88,13 +89,10 @@ func resolveOrganizeApplyConfig(
 			return worker.ApplyPhaseConfig{}, fmt.Errorf("invalid video collision decision path")
 		}
 	}
-	// A private copy that is always writable: collision review adds server-issued
-	// decisions for tag-replaced files (output.replace_existing_tags) to this map,
-	// and must never write into the caller's request data.
+	// Collision review adds server-issued decisions (output.replace_existing_tags),
+	// so it needs a writable map that is not the caller's request data.
 	ownDecisions := make(map[string]videocollision.Decision, len(decisions))
-	for source, decision := range decisions {
-		ownDecisions[source] = decision
-	}
+	maps.Copy(ownDecisions, decisions)
 	decisions = ownDecisions
 	resolved, seamErr := workflow.ResolveSeamStrings(workflow.SeamStringsInput{
 		OperationMode: func() string {

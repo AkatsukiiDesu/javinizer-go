@@ -14,6 +14,8 @@ import (
 
 	"github.com/javinizer/javinizer-go/internal/logging"
 	"github.com/javinizer/javinizer-go/internal/models"
+
+	_ "github.com/mattn/go-sqlite3"
 )
 
 const channel003Prefix = "h_003"
@@ -322,18 +324,6 @@ func (s *Store) LookupMovie(ctx context.Context, dvdID string) (*models.DumpMovi
 		return nil, models.ErrDumpMiss
 	}
 
-	var m models.DumpMovie
-	var makerID, labelID, seriesID, dvdIDCol sql.NullString
-	// All text columns are nullable in the dump (encoded as \N -> NULL on
-	// import), so every column scans into a sql.Null* to avoid Scan panics on
-	// NULL. The thumb gallery columns are retained only as a fallback when the
-	// full-size gallery range is absent (some dump rows populate only thumbs).
-	var titleEn, titleJa, commentEn, commentJa, sampleURL sql.NullString
-	var jacketFull, jacketThumb, galleryFirst, galleryLast sql.NullString
-	var thumbFirst, thumbLast sql.NullString
-	var siteID, serviceCode, releaseDate sql.NullString
-	var runtime sql.NullInt64
-	var found bool
 	for _, key := range keys {
 		var row dumpDVDRow
 		if len(exact) != 0 {
@@ -349,7 +339,32 @@ func (s *Store) LookupMovie(ctx context.Context, dvdID string) (*models.DumpMovi
 				continue
 			}
 		}
-		err = s.db.QueryRowContext(ctx, `SELECT
+		m, err := s.loadMovie(ctx, "dvd_id_norm = ? AND content_id = ?", key, row.contentID)
+		if err == nil {
+			return m, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("dump lookup movie %q: %w", key, err)
+		}
+	}
+	return nil, models.ErrDumpMiss
+}
+
+// loadMovie reads the first videos row matching where (a constant condition from
+// this file) and its relations. It returns sql.ErrNoRows when nothing matches.
+func (s *Store) loadMovie(ctx context.Context, where string, args ...any) (*models.DumpMovie, error) {
+	var m models.DumpMovie
+	var makerID, labelID, seriesID, dvdIDCol sql.NullString
+	// All text columns are nullable in the dump (encoded as \N -> NULL on
+	// import), so every column scans into a sql.Null* to avoid Scan panics on
+	// NULL. The thumb gallery columns are retained only as a fallback when the
+	// full-size gallery range is absent (some dump rows populate only thumbs).
+	var titleEn, titleJa, commentEn, commentJa, sampleURL sql.NullString
+	var jacketFull, jacketThumb, galleryFirst, galleryLast sql.NullString
+	var thumbFirst, thumbLast sql.NullString
+	var siteID, serviceCode, releaseDate sql.NullString
+	var runtime sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `SELECT
 		content_id, dvd_id, title_en, title_ja, comment_en, comment_ja,
 		runtime_mins, release_date, sample_url,
 		maker_id, label_id, series_id,
@@ -357,26 +372,18 @@ func (s *Store) LookupMovie(ctx context.Context, dvdID string) (*models.DumpMovi
 		gallery_full_first, gallery_full_last,
 		gallery_thumb_first, gallery_thumb_last,
 		site_id, service_code
-		FROM videos WHERE dvd_id_norm = ? AND content_id = ? LIMIT 1`, key, row.contentID,
-		).Scan(
-			&m.ContentID, &dvdIDCol, &titleEn, &titleJa, &commentEn, &commentJa,
-			&runtime, &releaseDate, &sampleURL,
-			&makerID, &labelID, &seriesID,
-			&jacketFull, &jacketThumb,
-			&galleryFirst, &galleryLast,
-			&thumbFirst, &thumbLast,
-			&siteID, &serviceCode,
-		)
-		if err == nil {
-			found = true
-			break
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("dump lookup movie %q: %w", key, err)
-		}
-	}
-	if !found {
-		return nil, models.ErrDumpMiss
+		FROM videos WHERE `+where+` LIMIT 1`, args...,
+	).Scan(
+		&m.ContentID, &dvdIDCol, &titleEn, &titleJa, &commentEn, &commentJa,
+		&runtime, &releaseDate, &sampleURL,
+		&makerID, &labelID, &seriesID,
+		&jacketFull, &jacketThumb,
+		&galleryFirst, &galleryLast,
+		&thumbFirst, &thumbLast,
+		&siteID, &serviceCode,
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	m.DVDID = dvdIDCol.String
@@ -403,56 +410,35 @@ func (s *Store) LookupMovie(ctx context.Context, dvdID string) (*models.DumpMovi
 	m.ServiceCode = serviceCode.String
 
 	s.populateMovie(ctx, &m, makerID, labelID, seriesID)
-
 	return &m, nil
 }
 
-// populateMovie loads every relation of an already-scanned videos row (maker,
-// label, series, director, trailer, actresses, categories) into m. It is shared
-// by LookupMovie and LookupMovieByContentID so both degrade identically.
+// populateMovie loads every relation of an already-scanned videos row into m.
+//
+// A missing row on a join is not an error (the movie simply has no
+// maker/director/etc.). A real query failure on a non-critical join is logged at
+// warn and the field degrades to nil/empty, so a single corrupt join table does
+// not force the entire movie back to rate-limit-prone HTTP.
 func (s *Store) populateMovie(ctx context.Context, m *models.DumpMovie, makerID, labelID, seriesID sql.NullString) {
-	// Joined entities. A missing row on a join is not an error (the movie
-	// simply has no maker/director/etc.). A real query failure on a
-	// non-critical join is logged at warn and the field degrades to nil/empty
-	// so a single corrupt join table does not force the entire movie back to
-	// rate-limit-prone HTTP — the core video data and already-resolved joins
-	// are still returned. Only the core videos-row query (above) hard-fails.
-	//
-	// Maker, label, series, director and trailer are fetched in ONE joined
-	// query (a hot batch scrape otherwise pays five extra round-trips per
-	// movie). If that query fails for any reason other than cancellation — a
-	// dropped or corrupt join table — fall back to the per-entity lookups below
-	// so each join degrades independently exactly as before.
-	joinedLoaded := false
-	if j, err := s.lookupJoined(ctx, m.ContentID, makerID, labelID, seriesID); err == nil {
-		m.Maker, m.Label, m.Series, m.Director, m.TrailerURL = j.maker, j.label, j.series, j.director, j.trailer
-		joinedLoaded = true
-	} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		s.logJoinDegraded(m.ContentID, "joined entities", err)
+	if e, err := s.lookupNamedEntity(ctx, "makers", makerID); err != nil {
+		s.logJoinDegraded(m.ContentID, "maker", err)
 	} else {
-		logging.Debugf("r18.dev dump: joined entity lookup failed for %q, using per-entity lookups: %v", m.ContentID, err)
+		m.Maker = e
 	}
-	if !joinedLoaded {
-		if e, err := s.lookupNamedEntity(ctx, "makers", makerID); err != nil {
-			s.logJoinDegraded(m.ContentID, "maker", err)
-		} else {
-			m.Maker = e
-		}
-		if e, err := s.lookupNamedEntity(ctx, "labels", labelID); err != nil {
-			s.logJoinDegraded(m.ContentID, "label", err)
-		} else {
-			m.Label = e
-		}
-		if e, err := s.lookupNamedEntity(ctx, "series", seriesID); err != nil {
-			s.logJoinDegraded(m.ContentID, "series", err)
-		} else {
-			m.Series = e
-		}
-		if d, err := s.lookupDirector(ctx, m.ContentID); err != nil {
-			s.logJoinDegraded(m.ContentID, "director", err)
-		} else {
-			m.Director = d
-		}
+	if e, err := s.lookupNamedEntity(ctx, "labels", labelID); err != nil {
+		s.logJoinDegraded(m.ContentID, "label", err)
+	} else {
+		m.Label = e
+	}
+	if e, err := s.lookupNamedEntity(ctx, "series", seriesID); err != nil {
+		s.logJoinDegraded(m.ContentID, "series", err)
+	} else {
+		m.Series = e
+	}
+	if d, err := s.lookupDirector(ctx, m.ContentID); err != nil {
+		s.logJoinDegraded(m.ContentID, "director", err)
+	} else {
+		m.Director = d
 	}
 	if a, err := s.lookupActresses(ctx, m.ContentID); err != nil {
 		s.logJoinDegraded(m.ContentID, "actresses", err)
@@ -464,12 +450,10 @@ func (s *Store) populateMovie(ctx context.Context, m *models.DumpMovie, makerID,
 	} else {
 		m.Categories = c
 	}
-	if !joinedLoaded {
-		if t, err := s.lookupTrailer(ctx, m.ContentID); err != nil {
-			s.logJoinDegraded(m.ContentID, "trailer", err)
-		} else {
-			m.TrailerURL = t
-		}
+	if t, err := s.lookupTrailer(ctx, m.ContentID); err != nil {
+		s.logJoinDegraded(m.ContentID, "trailer", err)
+	} else {
+		m.TrailerURL = t
 	}
 }
 
@@ -499,120 +483,14 @@ func (s *Store) LookupMovieByContentID(ctx context.Context, contentID string) (*
 	if s == nil || contentID == "" {
 		return nil, models.ErrDumpMiss
 	}
-	var m models.DumpMovie
-	var makerID, labelID, seriesID, dvdIDCol sql.NullString
-	var titleEn, titleJa, commentEn, commentJa, sampleURL sql.NullString
-	var jacketFull, jacketThumb, galleryFirst, galleryLast sql.NullString
-	var thumbFirst, thumbLast sql.NullString
-	var siteID, serviceCode, releaseDate sql.NullString
-	var runtime sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT
-		content_id, dvd_id, title_en, title_ja, comment_en, comment_ja,
-		runtime_mins, release_date, sample_url,
-		maker_id, label_id, series_id,
-		jacket_full_url, jacket_thumb_url,
-		gallery_full_first, gallery_full_last,
-		gallery_thumb_first, gallery_thumb_last,
-		site_id, service_code
-		FROM videos WHERE content_id = ? LIMIT 1`, contentID,
-	).Scan(
-		&m.ContentID, &dvdIDCol, &titleEn, &titleJa, &commentEn, &commentJa,
-		&runtime, &releaseDate, &sampleURL,
-		&makerID, &labelID, &seriesID,
-		&jacketFull, &jacketThumb,
-		&galleryFirst, &galleryLast,
-		&thumbFirst, &thumbLast,
-		&siteID, &serviceCode,
-	)
+	m, err := s.loadMovie(ctx, "content_id = ?", contentID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, models.ErrDumpMiss
 	}
 	if err != nil {
 		return nil, fmt.Errorf("dump lookup movie by content_id %q: %w", contentID, err)
 	}
-
-	// Same column mapping as LookupMovie (keep the two in sync).
-	m.DVDID = dvdIDCol.String
-	m.TitleEn = titleEn.String
-	m.TitleJa = titleJa.String
-	m.CommentEn = commentEn.String
-	m.CommentJa = commentJa.String
-	m.Runtime = int(runtime.Int64)
-	m.ReleaseDate = releaseDate.String
-	m.SampleURL = sampleURL.String
-	m.JacketFullURL = jacketFull.String
-	m.JacketThumbURL = jacketThumb.String
-	m.GalleryFirst = galleryFirst.String
-	m.GalleryLast = galleryLast.String
-	if m.GalleryFirst == "" || m.GalleryLast == "" {
-		m.GalleryFirst = thumbFirst.String
-		m.GalleryLast = thumbLast.String
-	}
-	m.SiteID = siteID.String
-	m.ServiceCode = serviceCode.String
-
-	s.populateMovie(ctx, &m, makerID, labelID, seriesID)
-	return &m, nil
-}
-
-type joinedEntities struct {
-	maker, label, series *models.DumpNamedEntity
-	director             *models.DumpDirector
-	trailer              string
-}
-
-// lookupJoined fetches the one-to-one relations of a video — maker, label,
-// series, first director and trailer — in a single round-trip. The ids come
-// from the already-loaded videos row and are bound as parameters of a one-row
-// derived table, so no table is re-scanned. A relation is nil/empty exactly
-// when the sequential lookups would have produced nil/empty: an unset or
-// dangling id, or no row.
-func (s *Store) lookupJoined(ctx context.Context, contentID string, makerID, labelID, seriesID sql.NullString) (joinedEntities, error) {
-	bind := func(id sql.NullString) any {
-		if !id.Valid || id.String == "" {
-			return nil // NULL never equals a primary key, so the LEFT JOIN yields no row
-		}
-		return id.String
-	}
-	var (
-		mkID, mkEn, mkJa, lbID, lbEn, lbJa, srID, srEn, srJa sql.NullString
-		drID, drKanji, drKana, drRomaji, trURL               sql.NullString
-	)
-	err := s.db.QueryRowContext(ctx, `SELECT
-			mk.id, mk.name_en, mk.name_ja,
-			lb.id, lb.name_en, lb.name_ja,
-			sr.id, sr.name_en, sr.name_ja,
-			dr.id, dr.name_kanji, dr.name_kana, dr.name_romaji,
-			tr.url
-		FROM (SELECT ? AS cid, ? AS mid, ? AS lid, ? AS sid) p
-		LEFT JOIN makers mk ON mk.id = p.mid
-		LEFT JOIN labels lb ON lb.id = p.lid
-		LEFT JOIN series sr ON sr.id = p.sid
-		LEFT JOIN directors dr ON dr.id = (
-			SELECT director_id FROM video_directors WHERE content_id = p.cid ORDER BY director_id LIMIT 1)
-		LEFT JOIN trailers tr ON tr.content_id = p.cid`,
-		contentID, bind(makerID), bind(labelID), bind(seriesID),
-	).Scan(&mkID, &mkEn, &mkJa, &lbID, &lbEn, &lbJa, &srID, &srEn, &srJa,
-		&drID, &drKanji, &drKana, &drRomaji, &trURL)
-	if err != nil {
-		return joinedEntities{}, fmt.Errorf("joined entity lookup for %q: %w", contentID, err)
-	}
-
-	var j joinedEntities
-	if mkID.Valid {
-		j.maker = &models.DumpNamedEntity{NameEn: mkEn.String, NameJa: mkJa.String}
-	}
-	if lbID.Valid {
-		j.label = &models.DumpNamedEntity{NameEn: lbEn.String, NameJa: lbJa.String}
-	}
-	if srID.Valid {
-		j.series = &models.DumpNamedEntity{NameEn: srEn.String, NameJa: srJa.String}
-	}
-	if drID.Valid {
-		j.director = &models.DumpDirector{NameKanji: drKanji.String, NameKana: drKana.String, NameRomaji: drRomaji.String}
-	}
-	j.trailer = trURL.String
-	return j, nil
+	return m, nil
 }
 
 // logJoinDegraded logs a non-critical join failure. Benign context

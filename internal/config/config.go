@@ -301,8 +301,8 @@ type OutputOperationConfig struct {
 	MoveSubtitles           bool                        `yaml:"move_subtitles" json:"move_subtitles"`
 	MoveFiles               bool                        `yaml:"move_files" json:"move_files"` // Move files instead of copying (default: false / copy)
 	LinkMode                string                      `yaml:"link_mode" json:"link_mode"`   // How copy mode places files (auto, hard, soft, none or copy)
-	SubtitleExtensions     []string                    `yaml:"subtitle_extensions" json:"subtitle_extensions"`
-	ReplaceExistingTags    []string                    `yaml:"replace_existing_tags" json:"replace_existing_tags"` // Filename tags whose files replace an existing file
+	SubtitleExtensions      []string                    `yaml:"subtitle_extensions" json:"subtitle_extensions"`
+	ReplaceExistingTags     []string                    `yaml:"replace_existing_tags" json:"replace_existing_tags"` // Filename tags whose files replace an existing file
 }
 
 // OutputMediaFormatConfig controls media filename templates.

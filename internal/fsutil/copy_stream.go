@@ -2,6 +2,7 @@ package fsutil
 
 import (
 	"io"
+	"runtime"
 	"sync"
 )
 
@@ -25,10 +26,12 @@ var copyBufferPool = sync.Pool{
 type readerOnly struct{ io.Reader }
 type writerOnly struct{ io.Writer }
 
-// copyStream copies src into dst for the staged copy lanes. Where the platform
-// has an in-kernel file copy (copy_file_range/sendfile/reflink on Linux and
-// FreeBSD — see kernelCopyAvailable) it defers to io.Copy so *os.File pairs
-// keep that zero-copy path; elsewhere it streams through a pooled 1 MiB buffer.
+// kernelCopyAvailable: Go copies between two *os.File values in the kernel
+// (copy_file_range/sendfile/reflink) only on these platforms.
+const kernelCopyAvailable = runtime.GOOS == "linux" || runtime.GOOS == "freebsd"
+
+// copyStream copies src into dst for the staged copy lanes: through io.Copy where
+// that keeps the in-kernel path, otherwise through a pooled 1 MiB buffer.
 func copyStream(dst io.Writer, src io.Reader) (int64, error) {
 	if kernelCopyAvailable {
 		return io.Copy(dst, src)

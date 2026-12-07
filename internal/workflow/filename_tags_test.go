@@ -76,9 +76,3 @@ func TestStepNFO_FolderNameDoesNotTrigger(t *testing.T) {
 	tags := runNFOStep(t, []string{"LTX"}, nil, models.FileMatchInfo{Name: "ABC-123.mp4", Path: "/inbox/LTX/ABC-123.mp4"})
 	assert.Empty(t, tags, "only the file's own name counts")
 }
-
-func TestAppendMissingTags(t *testing.T) {
-	assert.Equal(t, []string{"a", "b", "C"}, appendMissingTags([]string{"a", "b"}, []string{"B", "C", "c"}))
-	assert.Equal(t, []string{"x"}, appendMissingTags(nil, []string{"x"}))
-	assert.Nil(t, appendMissingTags(nil, nil))
-}

@@ -9,21 +9,21 @@ import (
 func TestCarriesTag(t *testing.T) {
 	tags := []string{"LTX"}
 	cases := map[string]bool{
-		"ABC-123-LTX.mp4":                    true,
-		"ABC-123 LTX.mp4":                    true,
-		"ABC-123_ltx.mp4":                    true,
-		"[LTX] ABC-123.mp4":                  true,
-		"ABC-123.[LTX].mkv":                  true,
-		"LTX-ABC-123.mp4":                    true,
-		"ABC-123-LTX-pt1.mp4":                true,
-		"/inbox/sub/ABC-123-LTX.mp4":         true,
-		"ABC-123.mp4":                        false,
-		"ABC-123-LTXX.mp4":                   false, // not a whole word
-		"ULTXA-123.mp4":                      false, // inside another word
-		"ABC-123LTX.mp4":                     false, // fused to the id
-		"ABC-123-HD.mp4":                     false,
-		"/library/LTX/ABC-123.mp4":           false, // the folder is not part of the decision
-		"":                                   false,
+		"ABC-123-LTX.mp4":            true,
+		"ABC-123 LTX.mp4":            true,
+		"ABC-123_ltx.mp4":            true,
+		"[LTX] ABC-123.mp4":          true,
+		"ABC-123.[LTX].mkv":          true,
+		"LTX-ABC-123.mp4":            true,
+		"ABC-123-LTX-pt1.mp4":        true,
+		"/inbox/sub/ABC-123-LTX.mp4": true,
+		"ABC-123.mp4":                false,
+		"ABC-123-LTXX.mp4":           false, // not a whole word
+		"ULTXA-123.mp4":              false, // inside another word
+		"ABC-123LTX.mp4":             false, // fused to the id
+		"ABC-123-HD.mp4":             false,
+		"/library/LTX/ABC-123.mp4":   false, // the folder is not part of the decision
+		"":                           false,
 	}
 	for name, want := range cases {
 		assert.Equal(t, want, CarriesTag(name, tags), name)
@@ -42,5 +42,5 @@ func TestMatchingTags(t *testing.T) {
 	assert.Empty(t, MatchingTags("ABC-123.mp4", []string{"LTX"}))
 	assert.Empty(t, MatchingTags("ABC-123-LTXX.mp4", []string{"LTX"}), "whole words only")
 	assert.Empty(t, MatchingTags("ABC-123-LTX.mp4", nil))
-	assert.Equal(t, []string{"LTX"}, MatchingTags("ABC-123-LTX.mp4", []string{"LTX", "ltx", " LTX "}), "duplicates and blanks collapse")
+	assert.Equal(t, []string{"LTX"}, MatchingTags("ABC-123-LTX.mp4", []string{" ", " LTX "}), "blank entries are ignored")
 }

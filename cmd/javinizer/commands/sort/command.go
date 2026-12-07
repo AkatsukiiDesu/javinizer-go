@@ -62,7 +62,7 @@ func Run(cmd *cobra.Command, args []string, configFile string) error {
 	if err != nil {
 		return err
 	}
-	if moveFiles && linkModeRaw != "" && !strings.EqualFold(linkModeRaw, "none") && !strings.EqualFold(linkModeRaw, "copy") {
+	if moveFiles && !resolved.LinkMode.IsCopy() {
 		return fmt.Errorf("--link-mode can only be used when --move is disabled")
 	}
 

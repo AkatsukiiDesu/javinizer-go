@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -77,7 +76,7 @@ func run(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	if moveFiles && linkModeRaw != "" && !strings.EqualFold(linkModeRaw, "none") && !strings.EqualFold(linkModeRaw, "copy") {
+	if moveFiles && !linkMode.IsCopy() {
 		return fmt.Errorf("--link-mode can only be used when --move is disabled")
 	}
 	if preset != "" {

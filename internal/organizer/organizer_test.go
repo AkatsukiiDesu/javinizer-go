@@ -1468,15 +1468,3 @@ func TestParseLinkMode_AutoCopyAndUnset(t *testing.T) {
 		}
 	}
 }
-
-func TestEffectiveLinkMode(t *testing.T) {
-	if got := effectiveLinkMode(LinkModeNone, LinkModeAuto); got != LinkModeAuto {
-		t.Fatalf("unset command mode should use configured default, got %q", got)
-	}
-	if got := effectiveLinkMode(LinkModeCopy, LinkModeAuto); got != LinkModeCopy {
-		t.Fatalf("explicit copy must beat the configured default, got %q", got)
-	}
-	if got := effectiveLinkMode(LinkModeNone, LinkModeNone); got != LinkModeCopy {
-		t.Fatalf("hand-built config without a default must copy, got %q", got)
-	}
-}

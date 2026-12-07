@@ -1204,7 +1204,7 @@ func (o *Organizer) Organize(ctx context.Context, cmd OrganizeCmd) (*OrganizeRes
 	// When MoveFiles=false, LinkMode is set from the command — strategy does copy/link.
 	plan.moveFiles = cmd.MoveFiles
 	if !cmd.MoveFiles {
-		plan.LinkMode = effectiveLinkMode(cmd.LinkMode, o.config.DefaultLinkMode)
+		plan.LinkMode = o.ConcreteLinkMode(ctx, cmd)
 	}
 
 	// Check for conflicts before executing

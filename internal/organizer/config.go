@@ -28,8 +28,8 @@ type Config struct {
 	RenameFile        bool
 	AllowRevert       bool
 	DefaultLinkMode   LinkMode // Applied when a command leaves LinkMode unset and is not moving files (zero value = plain copy)
-	FirstNameOrder    bool // true = FirstName LastName, false = LastName FirstName
-	ActressLanguageJA bool // true = prefer JapaneseName over First/Last for <ACTORS>/<ACTRESS> (mirrors nfo.actress_language_ja)
+	FirstNameOrder    bool     // true = FirstName LastName, false = LastName FirstName
+	ActressLanguageJA bool     // true = prefer JapaneseName over First/Last for <ACTORS>/<ACTRESS> (mirrors nfo.actress_language_ja)
 	UseCreditedName   bool
 
 	// MediaFormatConfig controls media filename templates and actress grouping.

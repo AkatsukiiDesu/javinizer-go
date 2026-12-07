@@ -22,10 +22,6 @@ type Scanner struct {
 	fs     afero.Fs
 	config *Config
 	extSet map[string]struct{}
-	// excludeFiles / excludeDirs are the config glob lists compiled once so the
-	// per-entry hot path does no glob parsing.
-	excludeFiles *nameMatcher
-	excludeDirs  *nameMatcher
 }
 
 // NewScanner returns a Scanner that selects files matching the configured extensions and exclude patterns.
@@ -35,11 +31,9 @@ func NewScanner(fs afero.Fs, cfg *Config) *Scanner {
 		extSet[strings.ToLower(ext)] = struct{}{}
 	}
 	return &Scanner{
-		fs:           fs,
-		config:       cfg,
-		extSet:       extSet,
-		excludeFiles: newNameMatcher(cfg.ExcludePatterns),
-		excludeDirs:  newNameMatcher(cfg.ExcludeDirs),
+		fs:     fs,
+		config: cfg,
+		extSet: extSet,
 	}
 }
 
@@ -155,7 +149,7 @@ func (s *Scanner) ScanWithFilter(ctx context.Context, rootPath string, maxFiles 
 		// Always process the root directory regardless of either.
 		if d.IsDir() {
 			if path != absPath {
-				if s.excludeDirs.matches(d.Name()) {
+				if matchesAny(s.config.ExcludeDirs, d.Name()) {
 					return filepath.SkipDir
 				}
 				if filterLower != "" && !strings.Contains(strings.ToLower(d.Name()), filterLower) {
@@ -386,6 +380,16 @@ func (s *Scanner) ScanSingleFromHandle(dir *os.File, canonicalPath string) (*Sca
 	return result, nil
 }
 
+// matchesAny reports whether name matches any glob; invalid globs never match.
+func matchesAny(patterns []string, name string) bool {
+	for _, pattern := range patterns {
+		if matched, err := filepath.Match(pattern, name); err == nil && matched {
+			return true
+		}
+	}
+	return false
+}
+
 // passesNameRules applies the rules that need only the file name: a configured
 // extension and no matching exclude pattern. No filesystem access.
 func (s *Scanner) passesNameRules(path string) bool {
@@ -393,7 +397,7 @@ func (s *Scanner) passesNameRules(path string) bool {
 	if _, hasValidExt := s.extSet[ext]; !hasValidExt {
 		return false
 	}
-	return !s.excludeFiles.matches(filepath.Base(path))
+	return !matchesAny(s.config.ExcludePatterns, filepath.Base(path))
 }
 
 // passesSize applies the configured minimum size to an already-known size.

@@ -1,30 +1,31 @@
 package organizer
 
 import (
-	"errors"
+	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 
-	"github.com/javinizer/javinizer-go/internal/fsutil"
+	"github.com/javinizer/javinizer-go/internal/logging"
+	"github.com/javinizer/javinizer-go/internal/operationmode"
 )
 
 // LinkMode selects how organized files reference their source (copy, hard link, or soft link).
 type LinkMode string
 
-// LinkMode values selecting how organized files link to their source.
+// LinkMode values selecting how organized files link to their source. Requests
+// may carry any of them; ConcreteLinkMode reduces them to hard, soft or none
+// before anything executes.
 const (
-	// LinkModeNone is the zero value: no explicit choice was made, so the
-	// configured default (output.link_mode) applies. Callers that need to force
-	// a plain byte copy use LinkModeCopy.
+	// LinkModeNone is the zero value: an unset request, and a plain copy once concrete.
 	LinkModeNone LinkMode = ""
-	// LinkModeCopy forces a plain byte copy (CLI/API token "none" or "copy").
+	// LinkModeCopy requests a plain copy even when the configured default links.
 	LinkModeCopy LinkMode = "none"
 	LinkModeHard LinkMode = "hard"
 	LinkModeSoft LinkMode = "soft"
-	// LinkModeAuto tries a hard link first and transparently falls back to a
-	// byte copy when the destination cannot hold a hard link of the source
-	// (different volume, filesystem without hard-link support, link-count limit).
+	// LinkModeAuto requests a hard link where the destination supports one, else a copy.
 	LinkModeAuto LinkMode = "auto"
 )
 
@@ -64,31 +65,62 @@ func (m LinkMode) IsCopy() bool {
 	return m == LinkModeNone || m == LinkModeCopy
 }
 
-// effectiveLinkMode resolves an unset per-command mode to the configured default.
-// An unset configured default is a plain copy, preserving behavior for callers
-// that build an organizer.Config by hand.
-func effectiveLinkMode(cmdMode, configDefault LinkMode) LinkMode {
-	if cmdMode != LinkModeNone {
-		return cmdMode
+// linkProbeSeq keeps concurrent probe names unique within a process.
+var linkProbeSeq atomic.Uint64
+
+// ConcreteLinkMode turns the requested link mode into the one to execute:
+// LinkModeHard, LinkModeSoft, or LinkModeNone (copy, or linking does not apply).
+// An unset request takes the configured default in organize-mode copies, and
+// "auto" is decided here, up front, because callers journal their recovery
+// intent by link mode before any file is published.
+func (o *Organizer) ConcreteLinkMode(ctx context.Context, cmd OrganizeCmd) LinkMode {
+	mode := cmd.LinkMode
+	if mode == LinkModeNone {
+		operation := cmd.OperationMode
+		if operation == "" {
+			operation = o.config.OperationMode
+		}
+		if cmd.MoveFiles || (operation != "" && operation != operationmode.OperationModeOrganize) {
+			return LinkModeNone
+		}
+		mode = o.config.DefaultLinkMode
 	}
-	if configDefault == LinkModeNone || !configDefault.IsValid() {
-		return LinkModeCopy
+	switch mode {
+	case LinkModeHard, LinkModeSoft:
+		return mode
+	case LinkModeAuto:
+		if !cmd.MoveFiles && !cmd.DryRun && o.canHardLink(ctx, cmd) {
+			return LinkModeHard
+		}
 	}
-	return configDefault
+	return LinkModeNone
 }
 
-// autoLinkFallsBack reports whether a failed hard-link install should be retried
-// as a plain copy: only in "auto" mode, only for errors that mean the destination
-// cannot hold a hard link of the source (different volume, no hard-link support,
-// link-count ceiling, or a path the OS cannot see at all), and never once a
-// publish may have landed (ErrPublishCompleted) — a landed link must not be
-// followed by a second install.
-func autoLinkFallsBack(mode LinkMode, err error) bool {
-	if mode != LinkModeAuto || err == nil {
+// canHardLink reports whether the planned destination can hold a hard link of the
+// source, by making (and removing) one in the nearest directory that exists.
+func (o *Organizer) canHardLink(ctx context.Context, cmd OrganizeCmd) bool {
+	plan, err := o.PlanOrganize(ctx, cmd)
+	if err != nil {
+		return false // the real organize step reports planning errors
+	}
+	dir := plan.TargetDir
+	for {
+		if _, err := o.fs.Stat(dir); err == nil {
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false
+		}
+		dir = parent
+	}
+	probe := filepath.Join(dir, fmt.Sprintf(".javinizer-linkprobe-%d-%d", os.Getpid(), linkProbeSeq.Add(1)))
+	if err := o.linker.hardlink(plan.SourcePath, probe); err != nil {
+		logging.Debugf("organizer: cannot hard link %s into %s, copying instead: %v", plan.SourcePath, dir, err)
 		return false
 	}
-	if errors.Is(err, fsutil.ErrPublishCompleted) {
-		return false
+	if err := o.fs.Remove(probe); err != nil {
+		logging.Warnf("organizer: could not remove link probe %s: %v", probe, err)
 	}
-	return isHardlinkFallbackError(err) || errors.Is(err, os.ErrNotExist)
+	return true
 }

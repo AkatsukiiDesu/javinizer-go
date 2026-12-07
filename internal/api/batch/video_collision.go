@@ -37,13 +37,9 @@ func configuredReplaceTags(snap *core.RuntimeSnapshot) []string {
 	return cfg.Output.Operation.ReplaceExistingTags
 }
 
-// autoReplaceDecision returns the Replace decision the server issues on its own
-// for a collision that qualifies under output.replace_existing_tags: the source
-// file's own name carries a configured tag, and the destination is an occupied
-// regular file the server could fingerprint (item.Kind "file" with a review
-// token). Anything else — an untagged file, a directory or symlink, an object
-// whose identity cannot be proven, a new or same-file destination — returns false
-// and is left for a person to decide exactly as before.
+// autoReplaceDecision returns the Replace decision the server issues itself under
+// output.replace_existing_tags. Only a tagged source colliding with a
+// fingerprinted regular file qualifies; everything else is left to the user.
 func autoReplaceDecision(source string, item videocollision.Collision, tags []string) (videocollision.Decision, bool) {
 	if len(tags) == 0 || item.Kind != videoCollisionKindFile || item.ReviewToken == "" || item.SelectedSource != "" {
 		return videocollision.Decision{}, false
@@ -130,10 +126,9 @@ func reviewVideoCollisions(ctx context.Context, snap *core.RuntimeSnapshot, job 
 		}
 		decision, explicit := cfg.OrganizeOptions.VideoCollisionDecisions[filepath.Clean(path)]
 		if !explicit {
-			if auto, ok := autoReplaceDecision(path, item, replaceTags); ok && cfg.OrganizeOptions.VideoCollisionDecisions != nil {
-				// Same signed, snapshot-bound decision a person would submit by
-				// choosing "Replace reviewed video": every verification, journaled
-				// backup and Undo guarantee of the reviewed path still applies.
+			if auto, ok := autoReplaceDecision(path, item, replaceTags); ok {
+				// The same signed decision a person would submit, so the reviewed
+				// Replace checks, journaled backup and Undo all still apply.
 				cfg.OrganizeOptions.VideoCollisionDecisions[filepath.Clean(path)] = auto
 				decision, explicit = auto, true
 				item.AutoPolicy = videocollision.Replace

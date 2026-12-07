@@ -310,9 +310,9 @@ type tagDatabaseConfig struct {
 // When enabled and the dump database is present, the r18.dev scraper consults
 // it for exact content_id resolution before falling back to live HTTP probing.
 type R18DevDumpConfig struct {
-	Enabled bool   `yaml:"enabled" json:"enabled"` // Consult local dump before HTTP content_id resolution
-	Path    string `yaml:"path" json:"path"`       // Sidecar SQLite path (empty = default data/r18dev/r18dev_dump.db)
-	UseCandidateRows bool `yaml:"use_candidate_rows" json:"use_candidate_rows"` // Build results from unverified dump candidate rows (skips HTTP)
+	Enabled          bool   `yaml:"enabled" json:"enabled"`                       // Consult local dump before HTTP content_id resolution
+	Path             string `yaml:"path" json:"path"`                             // Sidecar SQLite path (empty = default data/r18dev/r18dev_dump.db)
+	UseCandidateRows bool   `yaml:"use_candidate_rows" json:"use_candidate_rows"` // Build results from unverified dump candidate rows (skips HTTP)
 }
 
 // completenessConfig holds completeness scoring configuration
@@ -369,8 +369,8 @@ type NFOFormatConfig struct {
 
 // NFOExtraConfig holds additional NFO metadata lists.
 type NFOExtraConfig struct {
-	Tag     []string `yaml:"tag" json:"tag"`
-	Credits []string `yaml:"credits" json:"credits"`
+	Tag          []string `yaml:"tag" json:"tag"`
+	Credits      []string `yaml:"credits" json:"credits"`
 	FilenameTags []string `yaml:"filename_tags" json:"filename_tags"` // Tags added to a movie's NFO when its source filename carries them
 }
 
