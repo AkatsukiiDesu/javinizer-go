@@ -13,9 +13,11 @@ config_version: 3
 # Example: export JAVINIZER_SETUP_TRUSTED_CIDRS="172.16.0.0/12"
 # This adds the given networks to the default loopback-only allowlist.
 #
-# To allow private/LAN HTTP proxy profiles (e.g. Gluetun/Privoxy on LAN or
-# Docker bridge) in Web UI proxy tests, set JAVINIZER_PROXY_TRUSTED_CIDRS to a
-# comma-separated list of CIDRs or IP addresses (default: unset / blocked).
+# Private/LAN addresses are blocked by default (SSRF protection). To allow
+# private HTTP proxy profiles (e.g. Gluetun/Privoxy on LAN or Docker bridge),
+# or translation endpoints on your LAN (e.g. fetching models from a local
+# OpenAI-compatible LLM server in the Web UI), set JAVINIZER_PROXY_TRUSTED_CIDRS
+# to a comma-separated list of CIDRs or IP addresses (default: unset / blocked).
 # Example: export JAVINIZER_PROXY_TRUSTED_CIDRS="192.168.1.0/24,172.16.0.0/12"
 
 # Interface language (i18n) preference shared by the Web UI and TUI.

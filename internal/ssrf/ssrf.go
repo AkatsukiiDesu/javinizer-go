@@ -20,7 +20,8 @@ import (
 )
 
 const (
-	// ProxyTrustedCIDRsEnv is the environment variable listing comma-separated CIDRs/IPs allowed for private proxy hosts.
+	// ProxyTrustedCIDRsEnv is the environment variable listing comma-separated CIDRs/IPs allowed for private proxy hosts
+	// and for private translation endpoints queried by the API (model discovery, DeepL usage).
 	ProxyTrustedCIDRsEnv = "JAVINIZER_PROXY_TRUSTED_CIDRS"
 	schemeHTTP           = "http"
 	schemeHTTPS          = "https"

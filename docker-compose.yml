@@ -66,7 +66,8 @@ services:
       # Without this, setup is only available from localhost inside the container
       - JAVINIZER_SETUP_TRUSTED_CIDRS=${JAVINIZER_SETUP_TRUSTED_CIDRS:-172.16.0.0/12}
 
-      # Optional: Trusted CIDRs or IPs for private/LAN HTTP proxy profiles in Web UI proxy tests
+      # Optional: Trusted CIDRs or IPs on private/LAN addresses, for HTTP proxy profiles
+      # and for translation endpoints the Web UI queries (e.g. fetching models from a local LLM server)
       # - JAVINIZER_PROXY_TRUSTED_CIDRS=192.168.1.0/24,172.16.0.0/12
 
     healthcheck:

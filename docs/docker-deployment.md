@@ -167,7 +167,7 @@ Javinizer uses a `.env` file to configure Docker Compose variables. This makes i
 | `LOG_LEVEL` | Log verbosity (`debug`, `info`, `warn`, `error`); overrides `config.yaml` | `info` | No |
 | `JAVINIZER_TEMP_DIR` | Temp directory for file processing | `/javinizer/temp` | No |
 | `JAVINIZER_SETUP_TRUSTED_CIDRS` | Trusted CIDRs for the first-run `/auth/setup` endpoint (Docker bridge gateway) | `172.16.0.0/12` | No |
-| `JAVINIZER_PROXY_TRUSTED_CIDRS` | Trusted CIDRs or IPs allowed for private/LAN proxy endpoints during Web UI proxy tests (e.g. `192.168.1.0/24,172.16.0.0/12`) | _(unset)_ | No |
+| `JAVINIZER_PROXY_TRUSTED_CIDRS` | Trusted CIDRs or IPs that may resolve to private/LAN addresses: proxy endpoints (Web UI proxy tests and media proxying) and translation endpoints queried from the Web UI (model discovery, DeepL usage), e.g. a local LLM server. Example: `192.168.1.0/24,172.16.0.0/12` or `10.0.1.28/32` | _(unset)_ | No |
 | `JAVINIZER_SETUP_SECRET` | Bootstrap secret sent as `X-Setup-Secret` header for `/auth/setup` (takes precedence over the CIDR check) | _(unset)_ | No |
 | `FLARESOLVERR_HOST_PORT` | Host port for the optional FlareSolverr service | 8191 | No |
 | `FLARESOLVERR_LOG_LEVEL` | FlareSolverr log verbosity | `info` | No |
