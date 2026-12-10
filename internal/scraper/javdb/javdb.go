@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -19,6 +20,7 @@ import (
 	"github.com/javinizer/javinizer-go/internal/logging"
 	"github.com/javinizer/javinizer-go/internal/models"
 	"github.com/javinizer/javinizer-go/internal/ratelimit"
+	"github.com/javinizer/javinizer-go/internal/remasterid"
 	"github.com/javinizer/javinizer-go/internal/scraperutil"
 	"github.com/javinizer/javinizer-go/internal/ssrf"
 	"golang.org/x/net/html"
@@ -32,95 +34,48 @@ const (
 var (
 	errCountryRestricted = errors.New("JavDB restricts access from the country of this connection")
 
-	nonAlphaNumRegex = regexp.MustCompile(`[^A-Za-z0-9]+`)
-	runtimeRegex     = regexp.MustCompile(`(\d+)`)
-	ratingRegex      = regexp.MustCompile(`([0-9]+(?:\.[0-9]+)?)`)
-	votesRegex       = regexp.MustCompile(`([0-9][0-9,]*)`)
-	// URL extraction pattern
-	javdbVideoPathRegex = regexp.MustCompile(`/v/([A-Za-z0-9]+)`)
-
-	// Separator-pinned remaster identity: the series shape a separator-
-	// bearing display id pins in its first segment, the compact
-	// series/number split whose t28 branch decodes compact spellings
-	// under the shared t28 rule, and the raw channel-prefixed cid shape
-	// whose h_/n_ letter is maker junk, not the series.
-	remasterSeriesSegmentRegex = regexp.MustCompile(`^\d*(?:t28|[a-z]+)$`)
-	remasterCompactSplitRegex  = regexp.MustCompile(`^(\d*)(T28|[A-Z]+)(\d+)$`)
-	remasterUnderscoreCIDRegex = regexp.MustCompile(`^[hn]_\d+(?:t28|[a-z]+)\d+[a-z]{0,3}$`)
-	// The raw cid shape a separator-free spelling takes when it is a
-	// content id rather than a display id — the raw-vs-display distinction
-	// the AI number-free exemption keys on (see isRawRemasterCIDShape),
-	// mirroring the DMM/R18 classifiers' shape (rawRemasterCIDShapeRegex):
-	// a catalog-digit prefix, a five-digit zero-padded number (the leading
-	// zero is the padding evidence — display numbers never carry one), or
-	// the prefix-free t28 tail whose compact display spelling doubles as
-	// the raw cid (t28123h is T-28123H). A non-padded five-digit
-	// separator-free form (abc12345h) is a display id whose server cid is
-	// catalog-prefixed, so it must not read as raw.
-	remasterRawCIDShapeRegex = regexp.MustCompile(`^(?:\d+(?:t28|[a-z]+)\d+[a-z]{0,3}|(?:t28(?:0\d{4}|\d{3})|[a-z]+0\d{4})[a-z]{0,3})$`)
+	nonAlphaNumRegex          = regexp.MustCompile(`[^A-Za-z0-9]+`)
+	runtimeRegex              = regexp.MustCompile(`(\d+)`)
+	ratingRegex               = regexp.MustCompile(`([0-9]+(?:\.[0-9]+)?)`)
+	votesRegex                = regexp.MustCompile(`([0-9][0-9,]*)`)
+	javdbVideoPathRegex       = regexp.MustCompile(`/v/([A-Za-z0-9]+)`)
+	remasterCompactSplitRegex = regexp.MustCompile(`^(\d*)(T28|[A-Z]+)(\d+)$`)
 )
 
 // scraper implements the JavDB scraper.
 type scraper struct {
-	client        *resty.Client
-	flaresolverr  *httpclient.FlareSolverr
-	enabled       bool
-	baseURL       string
-	proxyOverride *models.ProxyConfig
-	downloadProxy *models.ProxyConfig
-	rateLimiter   *ratelimit.Limiter
-	settings      models.ScraperSettings // stores the full settings for Config() method
-	cookieMu      sync.Mutex             // protects cookie mutations on shared client
+	client       *resty.Client
+	flaresolverr *httpclient.FlareSolverr
+	enabled      bool
+	baseURL      string
+	rateLimiter  *ratelimit.Limiter
+	settings     models.ScraperSettings
+	cookieMu     sync.Mutex
+	cookies      map[string]http.Cookie
 }
 
 // New creates a new JavDB scraper.
 // newScraper creates a new JavDB scraper.
 func newScraper(settings *models.ScraperSettings, globalProxy *models.ProxyConfig, globalFlareSolverr models.FlareSolverrConfig) *scraper {
-	// Preserve decoded numeric presence without opting in to automatic cookies.
-	configForHTTP := settings.Clone()
-	configForHTTP.Cookies = nil
-
-	client, flaresolverr, err := httpclient.FromScraperSettings(&configForHTTP, globalProxy, globalFlareSolverr,
+	result := httpclient.InitScraperClient(settings, globalProxy, globalFlareSolverr,
+		httpclient.WithFlareSolverr(),
 		httpclient.WithHeaders(httpclient.StandardHTMLHeaders()),
 		httpclient.WithHeaders(httpclient.UserAgentHeader(settings.UserAgent)),
-	).BuildWithFlareSolverr()
-
-	proxyEnabled := false
-	var proxyCfg *models.ProxyProfile
-	if globalProxy != nil {
-		proxyEnabled = globalProxy.Enabled
-		proxyCfg = models.ResolveScraperProxy(*globalProxy, settings.Proxy)
-	}
-	if settings.Proxy != nil && settings.Proxy.Enabled {
-		proxyEnabled = true
-	}
-	usingProxy := err == nil && proxyEnabled && proxyCfg != nil && strings.TrimSpace(proxyCfg.URL) != ""
-	if err != nil {
-		logging.Errorf("JavDB: Failed to create HTTP client with proxy/flaresolverr: %v, using explicit no-proxy fallback", err)
-		client = httpclient.NewRestyClientNoProxy(time.Duration(settings.Timeout)*time.Second, settings.RetryCount)
-		flaresolverr = nil
-	}
-
-	baseURL := settings.BaseURL
-	if baseURL == "" {
-		baseURL = defaultBaseURL
-	}
+	)
 
 	s := &scraper{
-		client:        client,
-		flaresolverr:  flaresolverr,
-		enabled:       settings.Enabled,
-		baseURL:       strings.TrimRight(baseURL, "/"),
-		rateLimiter:   ratelimit.NewLimiter(time.Duration(settings.RateLimit) * time.Millisecond),
-		proxyOverride: settings.Proxy,
-		downloadProxy: settings.DownloadProxy,
-		settings:      *settings,
+		client:       result.Client,
+		flaresolverr: result.FlareSolverr,
+		enabled:      settings.Enabled,
+		baseURL:      scraperutil.ResolveBaseURL(settings.BaseURL, defaultBaseURL),
+		rateLimiter:  ratelimit.NewLimiter(time.Duration(settings.RateLimit) * time.Millisecond),
+		settings:     settings.Clone(),
 	}
 
-	if usingProxy && proxyCfg != nil {
-		logging.Infof("JavDB: Using proxy %s", httpclient.SanitizeProxyURL(proxyCfg.URL))
+	if result.ProxyEnabled && result.ProxyProfile != nil && strings.TrimSpace(result.ProxyProfile.URL) != "" {
+		logging.Infof("JavDB: Using proxy %s", httpclient.SanitizeProxyURL(result.ProxyProfile.URL))
 	}
-	if settings.UseFlareSolverr && flaresolverr == nil {
+	if settings.UseFlareSolverr && result.FlareSolverr == nil {
 		logging.Warn("JavDB: use_flaresolverr=true but no FlareSolverr client is configured")
 	}
 
@@ -221,12 +176,6 @@ func (s *scraper) ScrapeURL(ctx context.Context, urlStr string) (*models.Scraper
 
 	// Verify we got meaningful metadata
 	if !hasDetailMetadata(result, videoID) {
-		// Check if this might be a Cloudflare challenge page or login page
-		if challengedetect.IsCloudflareChallengePage(html) {
-			return nil, models.NewScraperChallengeError("JavDB",
-				"JavDB returned a Cloudflare challenge page (request blocked; check FlareSolverr/proxy configuration)")
-		}
-
 		// Retry once with direct HTTP request
 		logging.Warnf("JavDB ScrapeURL: Parsed sparse detail response, retrying via direct request")
 		retryHTML, err := s.fetchPageDirectCtx(ctx, urlStr)
@@ -247,17 +196,8 @@ func (s *scraper) ScrapeURL(ctx context.Context, urlStr string) (*models.Scraper
 	return result, nil
 }
 
-// ResolveDownloadProxyForHost declares JavDB-owned media hosts for downloader proxy routing.
 func (s *scraper) ResolveDownloadProxyForHost(host string) (*models.ProxyConfig, *models.ProxyConfig, bool) {
-	host = strings.ToLower(strings.TrimSpace(host))
-	if host == "" {
-		return nil, nil, false
-	}
-	if host == "jdbstatic.com" || strings.HasSuffix(host, ".jdbstatic.com") ||
-		host == "javdb.com" || strings.HasSuffix(host, ".javdb.com") {
-		return s.settings.DownloadProxy, s.settings.Proxy, true
-	}
-	return nil, nil, false
+	return scraperutil.ResolveDownloadProxyForHost(host, &s.settings, "jdbstatic.com", "javdb.com")
 }
 
 func (s *scraper) GetURL(ctx context.Context, id string) (string, error) {
@@ -309,7 +249,7 @@ func (s *scraper) Search(ctx context.Context, id string) (*models.ScraperResult,
 			doc, err := goquery.NewDocumentFromReader(strings.NewReader(html))
 			if err == nil {
 				result := s.parseDetailPage(doc, directURL, cleanID)
-				if hasDetailMetadata(result, cleanID) && detailIdentityMatchesQuery(result, cleanID) {
+				if hasDetailMetadata(result, cleanID) {
 					logging.Debugf("JavDB: Found movie via direct URL: %s", directURL)
 					return result, nil
 				}
@@ -481,7 +421,7 @@ func (s *scraper) findDetailSelectionCtx(ctx context.Context, id string) (string
 					// Require one interpretation; only a literal compact raw card,
 					// not another stripped catalog/channel prefix, stays exact.
 					match = idMatchNormalized
-					key := candidateKey.series + ":" + trimRemasterNumberPadding(candidateKey.number) + ":" + candidateKey.catalogSuffix + ":" + scraperutil.ResolveURL(s.baseURL, href)
+					key := candidateKey.series + ":" + remasterid.TrimNumberZeros(candidateKey.number) + ":" + candidateKey.catalogSuffix + ":" + scraperutil.ResolveURL(s.baseURL, href)
 					bridgedCandidates[key] = true
 				}
 			}
@@ -504,17 +444,25 @@ func (s *scraper) findDetailSelectionCtx(ctx context.Context, id string) (string
 	}
 
 	// Fallback: if only one detail link exists, use it.
-	detailLinks := make([]string, 0, 1)
+	type fallbackDetailLink struct {
+		url string
+		uid string
+	}
+	detailLinks := make([]fallbackDetailLink, 0, 1)
 	doc.Find(".movie-list .item a[href]").Each(func(_ int, sel *goquery.Selection) {
 		if href, ok := sel.Attr("href"); ok && strings.Contains(href, "/v/") {
-			detailLinks = append(detailLinks, scraperutil.ResolveURL(s.baseURL, href))
+			uid := strings.TrimSpace(sel.Closest(".item").Find(".uid").First().Text())
+			detailLinks = append(detailLinks, fallbackDetailLink{
+				url: scraperutil.ResolveURL(s.baseURL, href),
+				uid: uid,
+			})
 		}
 	})
 	// Marker queries skip the fallback too: a lone listed item cannot be
 	// assumed to be the requested remaster (DV-818 must not stand in for
 	// DV-818AI).
-	if len(detailLinks) == 1 && !markerQuery {
-		return detailLinks[0], id, nil
+	if len(detailLinks) == 1 && !markerQuery && (detailLinks[0].uid == "" || !scraperutil.MovieIDsConflict(detailLinks[0].uid, id)) {
+		return detailLinks[0].url, id, nil
 	}
 
 	return "", "", models.NewScraperNotFoundError("JavDB", fmt.Sprintf("movie %s not found on JavDB", id))
@@ -590,6 +538,36 @@ func redactLogURL(rawURL string) string {
 	return u.String()
 }
 
+func (s *scraper) storeCookies(cookies []http.Cookie) {
+	if len(cookies) == 0 {
+		return
+	}
+	s.cookieMu.Lock()
+	if s.cookies == nil {
+		s.cookies = make(map[string]http.Cookie, len(cookies))
+	}
+	for _, c := range cookies {
+		if c.Name != "" {
+			s.cookies[c.Name] = c
+		}
+	}
+	s.cookieMu.Unlock()
+}
+
+func (s *scraper) snapshotCookies() []*http.Cookie {
+	s.cookieMu.Lock()
+	defer s.cookieMu.Unlock()
+	if len(s.cookies) == 0 {
+		return nil
+	}
+	out := make([]*http.Cookie, 0, len(s.cookies))
+	for _, c := range s.cookies {
+		cc := c
+		out = append(out, &cc)
+	}
+	return out
+}
+
 func (s *scraper) fetchPageCtx(ctx context.Context, targetURL string) (string, error) {
 	if err := s.validateFetchURL(targetURL); err != nil {
 		return "", err
@@ -598,7 +576,11 @@ func (s *scraper) fetchPageCtx(ctx context.Context, targetURL string) (string, e
 		return "", err
 	}
 
-	resp, err := s.client.R().SetContext(ctx).Get(targetURL)
+	req := s.client.R().SetContext(ctx)
+	if cookies := s.snapshotCookies(); len(cookies) > 0 {
+		req.SetCookies(cookies)
+	}
+	resp, err := req.Get(targetURL)
 	if err == nil && resp != nil && resp.StatusCode() == 200 {
 		html := resp.String()
 		if isCountryRestrictionPage(html) {
@@ -614,16 +596,12 @@ func (s *scraper) fetchPageCtx(ctx context.Context, targetURL string) (string, e
 
 	if s.settings.UseFlareSolverr && s.flaresolverr != nil {
 		logging.Debugf("JavDB: Resolving via FlareSolverr: %s", targetURL)
-		html, cookies, fsErr := s.flaresolverr.ResolveURL(targetURL)
+		html, cookies, fsErr := s.flaresolverr.ResolveURLCtx(ctx, targetURL)
 		if fsErr == nil {
 			if isCountryRestrictionPage(html) {
 				return "", countryRestrictionError()
 			}
-			s.cookieMu.Lock()
-			for _, c := range cookies {
-				s.client.SetCookie(&c)
-			}
-			s.cookieMu.Unlock()
+			s.storeCookies(cookies)
 			if challengedetect.IsCloudflareChallengePage(html) {
 				return "", models.NewScraperChallengeError(
 					"JavDB",
@@ -631,6 +609,9 @@ func (s *scraper) fetchPageCtx(ctx context.Context, targetURL string) (string, e
 				)
 			}
 			return html, nil
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
 		}
 		logging.Warnf("JavDB: FlareSolverr failed, falling back to direct request result: %v", fsErr)
 	}
@@ -646,17 +627,25 @@ func (s *scraper) fetchPageDirectCtx(ctx context.Context, targetURL string) (str
 		return "", err
 	}
 
-	resp, err := s.client.R().SetContext(ctx).Get(targetURL)
+	req := s.client.R().SetContext(ctx)
+	if cookies := s.snapshotCookies(); len(cookies) > 0 {
+		req.SetCookies(cookies)
+	}
+	resp, err := req.Get(targetURL)
 	return s.fetchPageDirectResponse(resp, err)
 }
 
 func (s *scraper) fetchPageDirectResponse(resp *resty.Response, err error) (string, error) {
 	if err != nil {
-		// Wrap raw transport errors as a classified ScraperStatusError so request
-		// details (URL/headers) are not leaked through API/job errors; keep the
-		// raw detail only in debug logs.
 		logging.Debugf("JavDB: request failed: %v", err)
-		return "", models.NewScraperStatusError("JavDB", 0, "request failed: "+err.Error())
+		msg := "request failed: " + err.Error()
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) && urlErr.Err != nil {
+			msg = "request failed: " + urlErr.Err.Error()
+		}
+		se := models.NewScraperStatusError("JavDB", 0, msg)
+		se.Cause = err
+		return "", se
 	}
 	if resp.StatusCode() != 200 {
 		return "", models.NewScraperStatusError(
@@ -739,16 +728,16 @@ func hasDetailMetadata(result *models.ScraperResult, fallbackID string) bool {
 // exemption rides the same rank function rather than a stricter literal
 // comparison: a raw AI cid query (dv00899ai) accepts the display listing
 // it resolved to (DV-818AI) through the number-free rung, while raw H/HD
-// cids and display queries keep binding the number. Non-marker queries
-// carry no remaster identity to validate and keep the existing behavior,
-// as do results that publish no ID of their own: the page-served fallback
-// spelling (the query itself) ranks exact.
+// cids and display queries keep binding the number. A non-marker query
+// only rejects a page naming another title (ABC-123 for ABC-12), the
+// single-result fallback included. Results that publish no ID of their own
+// pass: the page-served fallback spelling is the query itself.
 func detailIdentityMatchesQuery(result *models.ScraperResult, query string) bool {
-	if remasterMarkerSuffix(query) == "" {
-		return true
-	}
 	if result == nil || strings.TrimSpace(result.ID) == "" {
 		return true
+	}
+	if remasterMarkerSuffix(query) == "" {
+		return !scraperutil.MovieIDsConflict(result.ID, query)
 	}
 	rank := remasterFoldMatchRank(result.ID, foldRemasterMarkerKey(query))
 	return rank == idMatchExact || rank == idMatchNormalized
@@ -1006,346 +995,85 @@ func trimVariantSuffix(id string) string {
 	return id
 }
 
-// remasterMarkerSuffix reports the remaster marker spelling (H, HD or AI) a
-// display ID carries at the end of its release number, behind the optional
-// E/Z catalog suffix letter, e.g. "RCT-156H" -> "H", "IPX-535ZH" -> "H" (Z
-// catalog suffix), "IPX-535-Z-HD" -> "HD" (the same Z-suffixed H-class
-// release), "DV-818AI" -> "AI". The matcher folds HD/AI spellings into
-// exactly this position when it propagates a remaster query, so a non-empty
-// result means the query targets a remaster release: its trailing letters
-// must never be read as a variant suffix of the base release, and the E/Z
-// suffix letter stays part of the release identity.
 func remasterMarkerSuffix(id string) string {
-	_, _, marker, ok := splitRemasterMarkerTail(normalizeIDForCompare(id))
+	_, _, marker, ok := remasterid.SplitMarkerTailUpper(normalizeIDForCompare(id))
 	if !ok {
 		return ""
 	}
 	return marker
 }
 
-// splitRemasterMarkerTail splits a normalized comparison id into the base
-// (series and release number), the optional E/Z catalog suffix letter, and
-// the leading marker spelling of its trailing remaster tail. The tail
-// grammar mirrors the matcher's: an optional E or Z catalog suffix rides
-// immediately in front of the terminal marker, so IPX-535ZH, IPX-535-Z-HD
-// and IPX-535-ZHD all carry the same Z-suffixed release, and a display
-// spelling may repeat the marker after the folded one (IPX-535-ZH-HD).
-// ok is false when the letters carry no marker at all (IPX-535Z is the
-// suffix-only base release, IPX-535A a part letter) or when no release
-// number precedes them.
-func splitRemasterMarkerTail(normalized string) (base, catalogSuffix, marker string, ok bool) {
-	// Locate the trailing ASCII letter run; the release number must sit
-	// immediately before it for the letters to be a marker tail.
-	runStart := len(normalized)
-	for runStart > 0 && normalized[runStart-1] >= 'A' && normalized[runStart-1] <= 'Z' {
-		runStart--
-	}
-	if runStart == len(normalized) || runStart == 0 {
-		return "", "", "", false
-	}
-	run := normalized[runStart:]
-	// The optional E/Z catalog suffix is parsed separately from the
-	// terminal marker: a bare E/Z without a following marker spells the
-	// suffix-only base release and carries no marker.
-	rest := run
-	if rest[0] == 'E' || rest[0] == 'Z' {
-		catalogSuffix = rest[:1]
-		rest = rest[1:]
-	}
-	marker, rest, ok = takeRemasterMarkerSpelling(rest)
-	if !ok {
-		return "", "", "", false
-	}
-	// A display spelling may repeat the marker behind the folded one
-	// (IPX-535-ZH-HD), so redundant trailing marker spellings collapse
-	// into the same tail; any other trailing letters end it, keeping
-	// run-of-the-mill part letters out of the marker class.
-	for rest != "" {
-		if _, rest, ok = takeRemasterMarkerSpelling(rest); !ok {
-			return "", "", "", false
-		}
-	}
-	return normalized[:runStart], catalogSuffix, marker, true
-}
-
-// takeRemasterMarkerSpelling strips one leading H/HD/AI marker spelling
-// from rest, reporting whether the head is a marker at all. HD is tried
-// before H so the two-letter spelling is not split in two.
-func takeRemasterMarkerSpelling(rest string) (marker, remaining string, ok bool) {
-	switch {
-	case strings.HasPrefix(rest, "HD"):
-		return "HD", rest[2:], true
-	case strings.HasPrefix(rest, "AI"):
-		return "AI", rest[2:], true
-	case strings.HasPrefix(rest, "H"):
-		return "H", rest[1:], true
-	default:
-		return "", rest, false
-	}
-}
-
-// foldRemasterMarkerID rewrites an id's trailing remaster tail to its
-// folded equivalence-class spelling, mirroring the matcher's
-// foldRemasterMarker (HD -> H): H and HD both spell the HD remaster while
-// AI stays its own class, the optional E/Z catalog suffix letter survives
-// the fold as part of the identity, and redundant trailing marker spellings
-// collapse — IPX-535ZH, IPX-535-Z-HD and IPX-535-ZH-HD all fold to
-// IPX535ZH. This lets a marker-carrying query match a candidate whose marker
-// spelling differs only within the H/HD class (RCT-156H vs RCT-156-HD); the
-// base release (no marker) and the suffix-only release (IPX-535Z) still
-// compare unequal. The compact spelling discards punctuation, so the
-// series/number identity it names belongs to remasterFoldKey: ids whose
-// boundary pins (T-28123H vs T28-123H) compare through the pinned key, and
-// this spelling serves the forms whose grammar does not pin.
 func foldRemasterMarkerID(id string) string {
 	normalized := normalizeIDForCompare(id)
-	base, catalogSuffix, marker, ok := splitRemasterMarkerTail(normalized)
+	base, catalogSuffix, marker, ok := remasterid.SplitMarkerTailUpper(normalized)
 	if !ok {
 		return normalized
 	}
-	return base + catalogSuffix + foldRemasterMarkerClass(marker)
+	return base + catalogSuffix + remasterid.FoldMarker(marker)
 }
 
-// foldRemasterMarkerClass folds a marker spelling into its comparison
-// class: H and HD both spell the HD remaster, while AI stays its own.
-func foldRemasterMarkerClass(marker string) string {
-	if marker == "AI" {
-		return "AI"
-	}
-	return "H"
-}
-
-// remasterFoldKey is a marker query's folded identity: the separator-pinned
-// series and number parsed BEFORE punctuation is discarded, the E/Z catalog
-// suffix that survives the fold, and the folded marker class. pinned is true
-// only when the id's grammar exposes that series/number boundary; compact
-// keeps the round-30 folded spelling the unpinned forms — spellings whose
-// series the segment regexes do not model — still compare under. rawCID
-// marks that the folded id spells a raw DMM content id rather than a
-// display spelling (see isRawRemasterCIDShape): remasterFoldMatchRank's
-// AI number-free exemption consults it on the query side, and the literal
-// cid binding consults it on the listing side.
 type remasterFoldKey struct {
-	series        string
-	number        string
-	catalogSuffix string
-	marker        string
-	compact       string
-	pinned        bool
-	rawCID        bool
-	// A compact unpadded digit-led spelling may also name a display series
-	// (300MIUM700H). Keep this alternate separate from the raw CID key.
+	series               string
+	number               string
+	catalogSuffix        string
+	marker               string
+	compact              string
+	pinned               bool
+	rawCID               bool
 	compactDisplaySeries string
 }
 
-// foldRemasterMarkerKey parses a display id's remaster identity with the
-// series/number boundary pinned before punctuation is discarded, as the
-// DMM/R18 identity code does (displayIdentityTuple / r18ParseRemasterTail):
-// a separator-bearing id takes its first separator-delimited segment as the
-// series — T-28123H is T+28123 while T28-123H is T28+123 — and a compact id
-// decodes through the t28-first split under the shared t28 rule, so a
-// prefix-free t28123h reads as the T-series T+28123 while its
-// catalog-prefixed spellings (9t28123h) keep the T28 label's T28+123. A
-// compact id's leading 1-4 digit run may be a DMM catalog/channel prefix
-// (1rct00156h is the RCT-156H remaster's cid), so its raw interpretation
-// strips that run as the DMM/R18 classifiers do. An unpadded compact form
-// also retains the possible digit-led display series for an exact-spelling
-// match; conflicting display interpretations must miss. A channel-prefixed
-// raw cid first drops its leading h_/n_ maker letter
-// (h_003abc00123hd -> ABC+00123+H; see stripRemasterChannelPrefix). The
-// tail grammar is splitRemasterMarkerTail's: the E/Z catalog
-// suffix rides in front of the marker, redundant marker spellings collapse
-// and HD folds into the H class. Ids whose grammar does not pin — no marker
-// tail, or a series/number split the regexes do not model — stay unpinned
-// and compare under the round-30 compact fold. The key additionally
-// records whether the id spells a raw content id rather than a display
-// spelling (rawCID, see isRawRemasterCIDShape) — the distinction the AI
-// number-free exemption in remasterFoldMatchRank keys on.
 func foldRemasterMarkerKey(id string) remasterFoldKey {
-	// A raw channel-prefixed content id (h_003abc00123hd) carries maker
-	// junk in front of its identity: the h_/n_ channel letter never spells
-	// the series, and the underscore it sits behind would pin a phantom
-	// single-letter series segment before the compact split ever reads the
-	// cid. Strip the channel prefix the same way the DMM/R18 classifiers
-	// read the spelling (underscoreCIDShapeRegex / r18PrefixedCIDRegex),
-	// so the stripped cid composes with the round-40b catalog-prefix rules
-	// below: h_003abc00123hd pins ABC+00123+H, the identity the ABC-123-HD
-	// display listing carries.
 	trimmed := strings.ToLower(strings.TrimSpace(id))
-	lower := stripRemasterChannelPrefix(trimmed)
+	lower := remasterid.StripChannelPrefix(trimmed)
 	key := remasterFoldKey{
 		compact: foldRemasterMarkerID(lower),
-		rawCID:  isRawRemasterCIDShape(trimmed),
+		rawCID:  remasterid.IsRawCIDShape(trimmed),
 	}
-	// Separator-bearing spellings pin the series boundary that compaction
-	// erases; a remainder the tail grammar cannot read as the bare number
-	// plus marker falls through to the compact split, mirroring DMM.
-	if series, rest, ok := remasterSeparatorSeriesTail(lower); ok {
+	if series, rest, ok := remasterid.SplitSeparatorSeriesTail(lower); ok {
 		if number, suffix, marker, ok := remasterPinnedNumberTail(rest); ok {
 			key.pin(series, number, suffix, marker)
 			return key
 		}
 	}
 	normalized := normalizeIDForCompare(lower)
-	base, suffix, marker, ok := splitRemasterMarkerTail(normalized)
+	base, suffix, marker, ok := remasterid.SplitMarkerTailUpper(normalized)
 	if !ok {
 		return key
 	}
 	if m := remasterCompactSplitRegex.FindStringSubmatch(base); m != nil {
-		// The t28 branch mirrors the rule the matcher, DMM and R18
-		// classifiers decode by (parseRemasterTail / r18ParseRemasterTail):
-		// a genuinely compact, prefix-free t28 with a three- or four-digit
-		// number reads as the T-series release — t28123h is T+28123 and
-		// t281234h is T+281234, the six-digit run the matcher's re-anchoring
-		// grammar decodes the same way, the release a manual search for
-		// either spelling targets on every source (see
-		// t28TailDecodesTSeries) — while the catalog digits prefixing a
-		// t28 cid (9t28123h, 55t28123h) are maker junk that leaves the T28
-		// label's T28+123 identity intact. Separator-bearing spellings never
-		// reinterpret: their series boundary is pinned — or falls through
-		// unresolved — above.
 		if m[2] == "T28" {
-			if m[1] == "" && t28TailDecodesTSeries(m[3]) && !strings.ContainsAny(lower, "-_. ") {
+			if m[1] == "" && remasterid.T28TailDecodesTSeries(m[3]) && !remasterid.HasSeparator(lower) {
 				key.pin("T", "28"+m[3], suffix, marker)
 			} else {
 				key.pin("T28", m[3], suffix, marker)
 			}
 		} else {
-			// Preserve the raw catalog interpretation, but an unpadded,
-			// channel-free compact form can also spell a digit-led display
-			// series. Only an exact folded spelling with an explicit series
-			// boundary may establish that alternate; it never gets the AI
-			// number-free bridge. T28 retains its separate boundary rules.
-			if len(m[1]) > 0 && len(m[1]) <= maxCatalogPrefixDigits && m[3][0] != '0' && !strings.ContainsAny(trimmed, "-_. ") {
+			if len(m[1]) > 0 && len(m[1]) <= remasterid.MaxCatalogPrefixDigits && m[3][0] != '0' && !remasterid.HasSeparator(trimmed) {
 				key.compactDisplaySeries = m[1] + m[2]
 			}
-			key.pin(stripCompactCatalogPrefix(m[1], m[2]), m[3], suffix, marker)
+			key.pin(remasterid.StripCompactCatalogPrefix(m[1], m[2]), m[3], suffix, marker)
 		}
 	}
 	return key
 }
 
-// t28TailDecodesTSeries reports whether a genuinely compact, prefix-free
-// t28 tail of this digit count reads as the T series rather than the T28
-// label: three-digit tails spell the five-digit T-series numbers (t28123h
-// is T+28123) and four-digit tails the six-digit ones (t281234h is T+281234,
-// the digit run the matcher's re-anchoring grammar decodes the same way),
-// while zero-padded five-digit tails (t2800123h) are the T28 label's padded
-// cids.
-func t28TailDecodesTSeries(tail string) bool {
-	return len(tail) == 3 || len(tail) == 4
-}
-
-// maxCatalogPrefixDigits bounds the digit run stripCompactCatalogPrefix
-// treats as a DMM catalog/channel prefix: the prefixes real prefixed cids
-// carry (the 1 in 1rct00156, the 9/55/118/874/1038 on the t28 cids) never
-// run past four digits.
-const maxCatalogPrefixDigits = 4
-
-// stripCompactCatalogPrefix removes a compact id's leading DMM catalog or
-// channel prefix digits for the raw interpretation of a compact id.
-// The catalog prefixes real prefixed cids carry (1rct00156h,
-// 118ipx00535h) run 1-4 digits and the series parts behind them are
-// letters-only in the r18.dev content-id prefix lookup. Digit-led display
-// series remain a separate possibility for unpadded compact forms; this
-// helper keeps the raw interpretation the DMM/R18 classifiers give the same
-// spellings through the same split (parseRemasterTail /
-// r18ParseRemasterTail return the digit-free series group), and the raw
-// content ids the matcher's tier-2 propagates must fold onto the display
-// listing's identity (1rct00156h -> RCT+00156+H, matching RCT-156-HD).
-// Longer digit runs match no known catalog prefix, so they stay glued to
-// the series and an ambiguous spelling is not over-stripped.
-func stripCompactCatalogPrefix(digits, series string) string {
-	if len(digits) > 0 && len(digits) <= maxCatalogPrefixDigits {
-		return series
-	}
-	return digits + series
-}
-
-// stripRemasterChannelPrefix removes a raw content id's leading h_/n_
-// channel prefix (with the letter's underscore) when the lowercase id has
-// the underscore cid shape: h_003abc00123hd -> 003abc00123hd. The channel
-// letter is maker junk — the DMM/R18 classifiers read the same spelling
-// through their prefixed-cid regexes (underscoreCIDShapeRegex /
-// r18PrefixedCIDRegex) and never treat it as the series — while the
-// catalog digit run it fronts stays for stripCompactCatalogPrefix to
-// bound, composing round 40b's rules. Spellings the cid shape does not
-// model keep every character: display ids and ambiguous forms are
-// untouched.
-func stripRemasterChannelPrefix(lower string) string {
-	if remasterUnderscoreCIDRegex.MatchString(lower) {
-		return lower[2:]
-	}
-	return lower
-}
-
-// isRawRemasterCIDShape reports whether a lowercased, trimmed marker-bearing
-// id spells a raw DMM content id rather than a display id — the raw-vs-
-// display distinction remasterFoldMatchRank's AI number-free exemption
-// keys on. The shape mirrors the DMM/R18 classifiers' raw-cid rules
-// (r18dev's isRawRemasterContentIDQuery / rawRemasterCIDShapeRegex): the
-// h_/n_ channel-prefixed cid shape is raw outright, any separator (-, _
-// . or space) pins a display spelling, and a separator-free form is raw
-// when it carries a catalog-digit prefix, a five-digit zero-padded number
-// (the leading zero is the padding evidence — display numbers never carry
-// one) or the prefix-free t28 tail whose compact display spelling doubles
-// as the raw cid (t28123h is T-28123H). A non-padded five-digit
-// separator-free form (abc12345h) is a display id whose server cid is
-// catalog-prefixed, so it must not read as raw.
-func isRawRemasterCIDShape(lower string) bool {
-	if remasterUnderscoreCIDRegex.MatchString(lower) {
-		return true
-	}
-	if strings.ContainsAny(lower, "-_. ") {
-		return false
-	}
-	return remasterRawCIDShapeRegex.MatchString(lower)
-}
-
-// pin fills the key's pinned identity, folding the marker spelling into its
-// comparison class and uppercasing the separator-pinned series so pinned
-// keys and compact-decoded keys compare alike.
 func (k *remasterFoldKey) pin(series, number, catalogSuffix, marker string) {
 	k.series = strings.ToUpper(series)
 	k.number = number
 	k.catalogSuffix = catalogSuffix
-	k.marker = foldRemasterMarkerClass(marker)
+	k.marker = remasterid.FoldMarker(marker)
 	k.pinned = true
 }
 
-// remasterSeparatorSeriesTail splits a separator-bearing display id into its
-// series segment and the joined remainder. Separators pin the series
-// boundary that compaction erases — T-28123-HD is series T number 28123,
-// not the T28+123 identity the compact form T28123HD decodes to. ok is
-// false when the id carries no separator or its first segment is not a
-// series shape (FC2-PPV spellings keep the compact comparison).
-func remasterSeparatorSeriesTail(lower string) (series, rest string, ok bool) {
-	if !strings.ContainsAny(lower, "-_. ") {
-		return "", "", false
-	}
-	parts := strings.FieldsFunc(lower, func(r rune) bool {
-		return r == '-' || r == '_' || r == '.' || r == ' '
-	})
-	if len(parts) < 2 || !remasterSeriesSegmentRegex.MatchString(parts[0]) {
-		return "", "", false
-	}
-	return parts[0], strings.Join(parts[1:], ""), true
-}
-
-// remasterPinnedNumberTail splits the separator-pinned remainder into the
-// release number, E/Z catalog suffix and marker spelling through the same
-// tail grammar splitRemasterMarkerTail applies, requiring the base to be
-// the bare release number: a remainder carrying letters of its own
-// (IPX-PPV-535H) does not pin and falls back to the compact comparison.
 func remasterPinnedNumberTail(rest string) (number, catalogSuffix, marker string, ok bool) {
-	base, suffix, spelling, tailOK := splitRemasterMarkerTail(strings.ToUpper(rest))
+	base, suffix, spelling, tailOK := remasterid.SplitMarkerTailUpper(strings.ToUpper(rest))
 	if !tailOK || !allDigits(base) {
 		return "", "", "", false
 	}
 	return base, suffix, spelling, true
 }
 
-// allDigits reports whether s is a nonempty run of ASCII digits.
 func allDigits(s string) bool {
 	if s == "" {
 		return false
@@ -1358,40 +1086,8 @@ func allDigits(s string) bool {
 	return true
 }
 
-// trimRemasterNumberPadding normalizes a release number's leading zeros for
-// the padding-equal rank — RCT-0156-HD and RCT-156H number the same
-// release — mirroring the DMM identity code's trimDisplayZeros.
-func trimRemasterNumberPadding(number string) string {
-	trimmed := strings.TrimLeft(number, "0")
-	if trimmed == "" {
-		return "0"
-	}
-	return trimmed
-}
-
-// remasterFoldMatchRank ranks a candidate listing id against a marker
-// query's folded key. With both sides pinned, the separator-pinned series,
-// catalog suffix, marker class and number compare directly — exact when
-// the spellings agree, padding-normalized when only the number's leading
-// zeros differ — so T-28123H and T28-123H never cross-match even though
-// their compact spellings coincide. A raw AI cid target adds one
-// number-free rung below exact: AI cid numbers are server slots that
-// diverge from the display number (dv00899ai is DV-818AI), so a raw AI
-// cid query accepts a same-series, same-suffix, same-class display
-// listing without the number — the DMM/R18 precedent's exception
-// (rawDisplayMatchesCID / pageDisplayIdentityForCID) — while raw H/HD
-// queries, display queries of every class and raw cid listings facing
-// raw cid queries all keep binding the number (different slots are
-// different releases, mirroring r18dev's rawRemasterCIDEqual). Any unpinned
-// side keeps the round-30 compact comparison instead; its variant rung
-// still dies at the caller, where the base release must not stand in
-// for the remaster.
 func remasterFoldMatchRank(candidate string, target remasterFoldKey) idMatchType {
 	c := foldRemasterMarkerKey(candidate)
-	// Exact compact evidence can retain a digit-led display series without
-	// reclassifying raw catalog IDs. Requiring that series on the explicitly
-	// pinned side excludes T/T28 collisions and keeps numbers and markers
-	// bound in both search-card and selected-detail comparisons.
 	if c.compact == target.compact &&
 		((target.compactDisplaySeries != "" && !c.rawCID && c.series == target.compactDisplaySeries) ||
 			(c.compactDisplaySeries != "" && !target.rawCID && target.series == c.compactDisplaySeries)) {
@@ -1404,19 +1100,10 @@ func remasterFoldMatchRank(candidate string, target remasterFoldKey) idMatchType
 		if c.number == target.number {
 			return idMatchExact
 		}
-		if trimRemasterNumberPadding(c.number) == trimRemasterNumberPadding(target.number) {
+		if remasterid.TrimNumberZeros(c.number) == remasterid.TrimNumberZeros(target.number) {
 			return idMatchNormalized
 		}
 		if target.rawCID && target.marker == "AI" && !c.rawCID {
-			// The raw AI number-free exemption: the slot number carries
-			// no display information (dv00899ai is DV-818AI), so any
-			// same-series, same-suffix, same-class display listing
-			// satisfies the identity — the honest reading the DMM/R18
-			// identity code already applies (rawDisplayMatchesCID /
-			// pageDisplayIdentityForCID). Search selection treats ALL display
-			// candidates at this rank, including coincidentally equal numbers,
-			// and requires uniqueness before bridging to a display identity.
-			// Raw cid listings keep their number-bound rank.
 			return idMatchNormalized
 		}
 		return idMatchNone
@@ -1487,20 +1174,17 @@ func parseRating(s string) *models.Rating {
 	score := 0.0
 	votes := 0
 
-	if m := ratingRegex.FindStringSubmatch(s); len(m) > 1 {
-		if v, err := strconv.ParseFloat(m[1], 64); err == nil {
+	if loc := ratingRegex.FindStringSubmatchIndex(s); len(loc) >= 4 {
+		if v, err := strconv.ParseFloat(s[loc[2]:loc[3]], 64); err == nil {
 			score = v
-			// JavDB usually shows ratings on a 5-point scale.
 			if score > 0 && score <= 5 {
 				score *= 2
 			}
 		}
-	}
-
-	allVotes := votesRegex.FindAllString(s, -1)
-	if len(allVotes) > 1 {
-		if v, err := strconv.Atoi(strings.ReplaceAll(allVotes[len(allVotes)-1], ",", "")); err == nil {
-			votes = v
+		if allVotes := votesRegex.FindAllString(s[loc[1]:], -1); len(allVotes) > 0 {
+			if v, err := strconv.Atoi(strings.ReplaceAll(allVotes[len(allVotes)-1], ",", "")); err == nil {
+				votes = v
+			}
 		}
 	}
 

@@ -24,6 +24,12 @@ func Register(reg scraperutil.ScraperRegistrar) {
 				Type:        "boolean",
 			},
 			{
+				Key:         "actress_thumb_from_db",
+				Label:       "Reuse Stored Actress Thumbnails",
+				Description: "Use the thumbnail already stored for an actress in the local database instead of probing DMM for one. Empty stored thumbnails are still probed.",
+				Type:        "boolean",
+			},
+			{
 				Key:         "placeholder_threshold",
 				Label:       "Placeholder Threshold",
 				Description: "File size threshold in KB for detecting placeholder images. Files smaller than this are considered potential placeholders.",
@@ -46,11 +52,12 @@ func Register(reg scraperutil.ScraperRegistrar) {
 		Priority: 90,
 		Constructor: func(deps scraperutil.ScraperDeps) (models.Scraper, error) {
 			opts := dmmOptions{
-				TimeoutSeconds: deps.TimeoutSeconds,
-				ScrapeActress:  deps.ScrapeActress,
-				Browser:        deps.Browser,
-				ContentIDRepo:  deps.ContentIDRepo,
-				R18DevDump:     deps.R18DevDump,
+				ScrapeActress: deps.ScrapeActress,
+				Browser:       deps.Browser,
+				ContentIDRepo: deps.ContentIDRepo,
+				ActressLookup: deps.ActressLookup,
+				DownloadProxy: deps.DownloadProxy,
+				R18DevDump:    deps.R18DevDump,
 			}
 			return newScraper(&deps.Settings, deps.GlobalProxy, deps.FlareSolverr, opts), nil
 		},

@@ -28,10 +28,11 @@ import (
 
 // stagingFileMode restores the pre-#224 mode semantics for staging writes:
 // the legacy OpenFile path let the kernel apply the process umask,
-// CreateExclusiveStagingFile deliberately Chmods the exact requested mode
-// instead. Without re-masking, organized files would land wider than the
-// configured umask permits (codex P1). With no cached umask this degenerates
-// to config.FilePerm unchanged.
+// CreateExclusiveStagingFileModeBestEffort applies the exact requested mode
+// when permitted and keeps filesystem-assigned permissions when chmod is
+// refused (issue #367). Without re-masking, organized files would land wider
+// than the configured umask permits (codex P1). With no cached umask this
+// degenerates to config.FilePerm unchanged.
 func stagingFileMode() os.FileMode {
 	return config.FilePerm &^ os.FileMode(config.UmaskValue())
 }
@@ -182,12 +183,7 @@ func CopyFileNoReplace(fs afero.Fs, src, dst string) error {
 	return copyStreamNoReplace(fs, srcFile, dst)
 }
 
-// CopyFileNoReplaceDigest is CopyFileNoReplace with the streamed bytes'
-// sha256 teed off the single publish pass: the destination provably carries
-// the returned digest (the staged file holds exactly the streamed bytes and
-// the bound publish renames it unchanged). No second read of the payload is
-// ever taken — the digest exists because the copy had to stream anyway.
-func CopyFileNoReplaceDigest(fs afero.Fs, src, dst string) (string, error) {
+func copyFileNoReplaceDigest(fs afero.Fs, src, dst string) (string, error) {
 	done, err := classifyNoreplaceDestination(fs, src, dst)
 	if done || err != nil {
 		return "", err
@@ -268,7 +264,7 @@ func copyStreamNoReplaceInstallReproof(fs afero.Fs, srcFile afero.File, dst stri
 	if err := ProbeNoClobberPublish(fs, filepath.Dir(dst)); err != nil {
 		return nil, err
 	}
-	staged, handle, err := CreateExclusiveStagingFile(fs, dst, ".nrstg", noreplaceOrdinal.Add(1), stagingFileMode())
+	staged, handle, err := CreateExclusiveStagingFileModeBestEffort(fs, dst, ".nrstg", noreplaceOrdinal.Add(1), stagingFileMode())
 	if err != nil {
 		return nil, fmt.Errorf("no-replace copy: exclusive staging for %s: %w", dst, err)
 	}
@@ -291,14 +287,15 @@ func copyStreamNoReplaceInstallReproof(fs afero.Fs, srcFile afero.File, dst stri
 	// staging entry and make the observation reject our own install.
 	strongDevice, strongInode, strongOK := streamedHandleIdentity(handle, stagedIdentity)
 	p := StagedPublish{
-		FS:          fs,
-		Publish:     func(fsys afero.Fs, s, d string) error { return PublishNoReplace(fsys, s, d) },
-		NoReplace:   true,
-		Staged:      staged,
-		Handle:      handle,
-		Dest:        dst,
-		Suffix:      ".nrstg",
-		NextOrdinal: nextNoReplaceOrdinal,
+		FS:             fs,
+		Publish:        func(fsys afero.Fs, s, d string) error { return PublishNoReplace(fsys, s, d) },
+		NoReplace:      true,
+		Staged:         staged,
+		Handle:         handle,
+		Dest:           dst,
+		Suffix:         ".nrstg",
+		NextOrdinal:    nextNoReplaceOrdinal,
+		ModeBestEffort: true,
 	}
 	info, err := PublishStagedBoundInfo(p)
 	if err != nil {
@@ -331,9 +328,11 @@ func copyStreamNoReplaceInstallReproof(fs afero.Fs, srcFile afero.File, dst stri
 // through the same bound discipline as a stream failure: nothing is
 // published and no digest is attributed.
 //
-// mode is the staged file's permission set, applied verbatim: the verified
-// composites hand down the ADMITTED source's bits (codex P2,
-// PRRT_kwDORn9KaM6pw_EY), every other caller passes stagingFileMode().
+// mode is the staged file's requested permission set: the verified composites
+// hand down the ADMITTED source's bits (codex P2, PRRT_kwDORn9KaM6pw_EY),
+// every other caller passes stagingFileMode(). On volumes that refuse POSIX
+// chmod outright (EPERM/ENOTSUP/EOPNOTSUPP), CreateExclusiveStagingFileModeBestEffort
+// keeps the filesystem-assigned permissions (issue #367).
 func copyStreamNoReplaceDigestReproof(fs afero.Fs, srcFile afero.File, dst string, reproof func() error, mode os.FileMode) (string, *BoundInstallIdentity, error) {
 	// All streaming entry points, including the verified composites, must
 	// reject incapable destinations before creating or filling payload staging.
@@ -341,7 +340,7 @@ func copyStreamNoReplaceDigestReproof(fs afero.Fs, srcFile afero.File, dst strin
 	if err := ProbeNoClobberPublish(fs, filepath.Dir(dst)); err != nil {
 		return "", nil, err
 	}
-	staged, handle, err := CreateExclusiveStagingFile(fs, dst, ".nrstg", noreplaceOrdinal.Add(1), mode)
+	staged, handle, err := CreateExclusiveStagingFileModeBestEffort(fs, dst, ".nrstg", noreplaceOrdinal.Add(1), mode)
 	if err != nil {
 		return "", nil, fmt.Errorf("no-replace copy: exclusive staging for %s: %w", dst, err)
 	}
@@ -365,14 +364,15 @@ func copyStreamNoReplaceDigestReproof(fs afero.Fs, srcFile afero.File, dst strin
 	// staging entry and make the observation reject our own install.
 	strongDevice, strongInode, strongOK := streamedHandleIdentity(handle, stagedIdentity)
 	p := StagedPublish{
-		FS:          fs,
-		Publish:     func(fsys afero.Fs, s, d string) error { return PublishNoReplace(fsys, s, d) },
-		NoReplace:   true,
-		Staged:      staged,
-		Handle:      handle,
-		Dest:        dst,
-		Suffix:      ".nrstg",
-		NextOrdinal: nextNoReplaceOrdinal,
+		FS:             fs,
+		Publish:        func(fsys afero.Fs, s, d string) error { return PublishNoReplace(fsys, s, d) },
+		NoReplace:      true,
+		Staged:         staged,
+		Handle:         handle,
+		Dest:           dst,
+		Suffix:         ".nrstg",
+		NextOrdinal:    nextNoReplaceOrdinal,
+		ModeBestEffort: true,
 	}
 	info, err := PublishStagedBoundInfo(p)
 	if err != nil {

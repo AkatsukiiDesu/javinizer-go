@@ -3,12 +3,14 @@ package scanner
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 
-	"github.com/javinizer/javinizer-go/internal/models"
 	"github.com/spf13/afero"
+
+	"github.com/javinizer/javinizer-go/internal/models"
 )
 
 const (
@@ -111,21 +113,23 @@ func (s *Scanner) ScanWithFilter(ctx context.Context, rootPath string, maxFiles 
 		return result, nil
 	}
 
-	// Normalize filter for case-insensitive matching
 	filterLower := strings.ToLower(filter)
 
-	// Walk errors are accumulated in result.Errors by this callback. Its only
-	// other returns are SkipDir and SkipAll, which WalkDir normalizes to nil.
-	// Admission errors above remain fatal; traversal returns a partial result.
+	select {
+	case <-ctx.Done():
+		result.TimedOut = true
+		return result, nil
+	default:
+	}
+
 	fileCount := 0
-	_ = filepath.WalkDir(absPath, func(path string, d os.DirEntry, err error) error {
-		// Check context for timeout/cancellation (check every 100 files for performance)
+	_ = s.walkDirEntry(absPath, fs.FileInfoToDirEntry(rootInfo), func(path string, d os.DirEntry, err error) error {
 		fileCount++
 		if fileCount%100 == 0 {
 			select {
 			case <-ctx.Done():
 				result.TimedOut = true
-				return filepath.SkipAll // Stop walking
+				return filepath.SkipAll
 			default:
 			}
 		}
@@ -135,36 +139,26 @@ func (s *Scanner) ScanWithFilter(ctx context.Context, rootPath string, maxFiles 
 			return nil // Continue scanning
 		}
 
-		// Symlinks are detected from the directory entry itself: WalkDir already
-		// read the entry type while listing the directory, so this costs no
-		// syscall (the previous per-entry lstat doubled the metadata round-trips,
-		// which is painful on NAS/SMB). Symlinks are never followed.
+		// Symlinks are detected from the directory entry itself, which on the real
+		// filesystem costs no extra syscall (a per-entry lstat doubles metadata
+		// round-trips, which is painful on NAS/SMB). Symlinks are never followed.
 		if d.Type()&os.ModeSymlink != 0 {
 			trackSkipped(result, path)
 			return nil
 		}
 
-		// For directories: prune excluded trees (never descend into them), and
-		// skip when a name filter is set and the directory name doesn't match.
-		// Always process the root directory regardless of either.
+		// For directories: prune excluded trees (never descend into them). Always
+		// process the root. The name filter applies to files only.
 		if d.IsDir() {
-			if path != absPath {
-				if matchesAny(s.config.ExcludeDirs, d.Name()) {
-					return filepath.SkipDir
-				}
-				if filterLower != "" && !strings.Contains(strings.ToLower(d.Name()), filterLower) {
-					// Skip this directory entirely - don't recurse into it
-					return filepath.SkipDir
-				}
+			if path != absPath && matchesAny(s.config.ExcludeDirs, d.Name()) {
+				return filepath.SkipDir
 			}
 			return nil
 		}
 
-		// For files: check if filter matches the file name
 		if filterLower != "" {
 			fileName := strings.ToLower(d.Name())
 			if !strings.Contains(fileName, filterLower) {
-				// File doesn't match filter, skip it
 				result.SkippedCount++
 				return nil
 			}
@@ -179,11 +173,11 @@ func (s *Scanner) ScanWithFilter(ctx context.Context, rootPath string, maxFiles 
 			return nil
 		}
 
-		// Only candidate videos pay for metadata, read through the scanner's own
-		// filesystem; the same info feeds both the size gate and the recorded
-		// Size/ModTime. A file whose metadata cannot be read is reported as an
-		// error and is not counted as scanned.
-		info, statErr := s.lstatInfo(path)
+		// Only candidate videos pay for metadata; the same info feeds both the
+		// size gate and the recorded Size/ModTime. A file whose metadata cannot
+		// be read is reported as an error and is not counted as scanned. (For
+		// virtual filesystems the walker already holds it, so this is free.)
+		info, statErr := d.Info()
 		if statErr != nil {
 			result.Errors = append(result.Errors, statErr)
 			return nil
@@ -216,6 +210,61 @@ func (s *Scanner) ScanWithFilter(ctx context.Context, rootPath string, maxFiles 
 	})
 
 	return result, nil
+}
+
+// walkDirEntry is filepath.WalkDir over the scanner's filesystem. Entry types
+// come from the directory listing, so no per-entry stat is needed. SkipDir
+// returned for a directory prunes just that directory.
+func (s *Scanner) walkDirEntry(path string, d os.DirEntry, fn fs.WalkDirFunc) error {
+	if err := fn(path, d, nil); err != nil {
+		if d.IsDir() && errors.Is(err, filepath.SkipDir) {
+			return nil
+		}
+		return err
+	}
+	if !d.IsDir() {
+		return nil
+	}
+	entries, err := s.readDirEntries(path)
+	if err != nil {
+		return fn(path, d, err)
+	}
+	_, isOsFs := s.fs.(*afero.OsFs)
+	for _, entry := range entries {
+		child := filepath.Join(path, entry.Name())
+		if !isOsFs {
+			// A virtual filesystem's listing may not report symlinks, so lstat.
+			info, err := s.lstatInfo(child)
+			if err != nil {
+				if err := fn(child, entry, err); err != nil {
+					return err
+				}
+				continue
+			}
+			entry = fs.FileInfoToDirEntry(info)
+		}
+		if err := s.walkDirEntry(child, entry, fn); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// readDirEntries lists a directory sorted by name. The real filesystem uses
+// os.ReadDir, which unlike afero.ReadDir does not stat every entry.
+func (s *Scanner) readDirEntries(path string) ([]os.DirEntry, error) {
+	if _, ok := s.fs.(*afero.OsFs); ok {
+		return os.ReadDir(path)
+	}
+	infos, err := afero.ReadDir(s.fs, path)
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]os.DirEntry, len(infos))
+	for i, info := range infos {
+		entries[i] = fs.FileInfoToDirEntry(info)
+	}
+	return entries, nil
 }
 
 // ScanSingle scans a single file or directory (non-recursive)

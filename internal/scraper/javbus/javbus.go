@@ -2,6 +2,7 @@ package javbus
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -36,50 +37,35 @@ var (
 
 // scraper implements the JavBus scraper.
 type scraper struct {
-	client        *resty.Client
-	enabled       bool
-	baseURL       string
-	language      string
-	proxyOverride *models.ProxyConfig
-	downloadProxy *models.ProxyConfig
-	rateLimiter   *ratelimit.Limiter
-	settings      models.ScraperSettings // stores the full settings for Config() method
+	client      *resty.Client
+	enabled     bool
+	baseURL     string
+	language    string
+	rateLimiter *ratelimit.Limiter
+	settings    models.ScraperSettings
 }
 
-// New creates a new JavBus scraper.
-// newScraper creates a new JavBus scraper.
 func newScraper(settings *models.ScraperSettings, globalProxy *models.ProxyConfig, globalFlareSolverr models.FlareSolverrConfig) *scraper {
 	result := httpclient.InitScraperClient(settings, globalProxy, globalFlareSolverr,
-		httpclient.WithScraperHeaders(httpclient.CombineHeaders(
+		httpclient.WithHeaders(httpclient.CombineHeaders(
 			httpclient.StandardHTMLHeaders(),
 			httpclient.UserAgentHeader(settings.UserAgent),
 			map[string]string{"Accept-Language": "ja,en-US;q=0.8,en;q=0.6,zh;q=0.5"},
 		)),
-		httpclient.WithScraperCookies(map[string]string{
+		httpclient.WithCookies(map[string]string{
 			"age":      "verified",
 			"dv":       "1",
 			"existmag": "mag",
 		}),
 	)
-	client := result.Client
-
-	base := strings.TrimSpace(settings.BaseURL)
-	if base == "" {
-		base = defaultBaseURL
-	}
-	base = strings.TrimRight(base, "/")
-
-	lang := normalizeLanguage(settings.Language)
 
 	s := &scraper{
-		client:        client,
-		enabled:       settings.Enabled,
-		baseURL:       base,
-		language:      lang,
-		rateLimiter:   ratelimit.NewLimiter(time.Duration(settings.RateLimit) * time.Millisecond),
-		proxyOverride: settings.Proxy,
-		downloadProxy: settings.DownloadProxy,
-		settings:      *settings,
+		client:      result.Client,
+		enabled:     settings.Enabled,
+		baseURL:     scraperutil.ResolveBaseURL(settings.BaseURL, defaultBaseURL),
+		language:    normalizeLanguage(settings.Language),
+		rateLimiter: ratelimit.NewLimiter(time.Duration(settings.RateLimit) * time.Millisecond),
+		settings:    *settings,
 	}
 
 	if result.ProxyEnabled && result.ProxyProfile.URL != "" {
@@ -89,49 +75,29 @@ func newScraper(settings *models.ScraperSettings, globalProxy *models.ProxyConfi
 	return s
 }
 
-// Name returns the scraper identifier.
 func (s *scraper) Name() string {
 	return "javbus"
 }
 
-// IsEnabled returns whether the scraper is enabled.
 func (s *scraper) IsEnabled() bool {
 	return s.enabled
 }
 
-// Config returns the scraper's configuration
 func (s *scraper) Config() *models.ScraperSettings {
 	cloned := s.settings.Clone()
 	return &cloned
 }
 
-// Close cleans up resources held by the scraper
 func (s *scraper) Close() error {
 	return nil
 }
 
-// ResolveDownloadProxyForHost declares JavBus-owned media hosts for downloader proxy routing.
 func (s *scraper) ResolveDownloadProxyForHost(host string) (*models.ProxyConfig, *models.ProxyConfig, bool) {
-	host = strings.ToLower(strings.TrimSpace(host))
-	if host == "" {
-		return nil, nil, false
-	}
-	if host == "javbus.com" || strings.HasSuffix(host, ".javbus.com") ||
-		host == "javbus.org" || strings.HasSuffix(host, ".javbus.org") {
-		return s.settings.DownloadProxy, s.settings.Proxy, true
-	}
-	return nil, nil, false
+	return scraperutil.ResolveDownloadProxyForHost(host, &s.settings, "javbus.com", "javbus.org")
 }
 
-// GetURL attempts to find a detail URL for the given movie ID.
 func (s *scraper) CanHandleURL(rawURL string) bool {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	return host == "javbus.com" || strings.HasSuffix(host, ".javbus.com") ||
-		host == "javbus.org" || strings.HasSuffix(host, ".javbus.org")
+	return scraperutil.URLMatchesHost(rawURL, "javbus.com", "javbus.org")
 }
 
 func (s *scraper) ExtractIDFromURL(urlStr string) (string, error) {
@@ -172,17 +138,8 @@ func (s *scraper) ScrapeURL(ctx context.Context, url string) (*models.ScraperRes
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch JavBus detail page: %w", err)
 	}
-	if status == 404 {
-		return nil, models.NewScraperNotFoundError("JavBus", "page not found")
-	}
-	if status == 429 {
-		return nil, models.NewScraperStatusError("JavBus", http.StatusTooManyRequests, "rate limited")
-	}
-	if status == 403 || status == 451 {
-		return nil, models.NewScraperStatusError("JavBus", status, "access blocked")
-	}
-	if status != 200 {
-		return nil, models.NewScraperStatusError("JavBus", status, fmt.Sprintf("JavBus returned status code %d", status))
+	if err := scraperutil.CheckHTTPStatus("JavBus", status); err != nil {
+		return nil, err
 	}
 
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(html))
@@ -218,24 +175,44 @@ func (s *scraper) getURLCtx(ctx context.Context, id string) (string, error) {
 		fmt.Sprintf("/uncensored/search/%s&type=0&parent=uc", url.PathEscape(id)),
 	}
 
+	hadOK := false
+	var lastErr error
 	for _, host := range searchHosts {
 		for _, p := range searchPaths {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return "", ctxErr
+			}
 			target := strings.TrimRight(host, "/") + p
 			html, status, err := s.fetchPageCtx(ctx, target)
 			if err != nil {
-				if scraperErr, ok := models.AsScraperError(err); ok && scraperErr.Kind == models.ScraperErrorKindBlocked {
+				if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					return "", err
+				}
+				if scraperErr, ok := models.AsScraperError(err); ok && (scraperErr.Kind == models.ScraperErrorKindBlocked || scraperErr.Kind == models.ScraperErrorKindRateLimited) {
+					return "", err
+				}
+				lastErr = err
+				continue
+			}
+			if status != http.StatusOK {
+				if status == http.StatusForbidden || status == http.StatusUnavailableForLegalReasons || status == http.StatusTooManyRequests {
+					return "", scraperutil.CheckHTTPStatus("JavBus", status)
+				}
+				if status != http.StatusNotFound {
+					lastErr = scraperutil.CheckHTTPStatus("JavBus", status)
 				}
 				continue
 			}
-			if status != 200 {
-				continue
-			}
+			hadOK = true
 
 			if detail := s.findDetailURL(html, host, id); detail != "" {
 				return s.applyLanguageToURL(detail), nil
 			}
 		}
+	}
+
+	if !hadOK && lastErr != nil {
+		return "", lastErr
 	}
 
 	return "", models.NewScraperNotFoundError("JavBus", fmt.Sprintf("movie %s not found on JavBus", id))
@@ -266,7 +243,11 @@ func (s *scraper) Search(ctx context.Context, id string) (*models.ScraperResult,
 		return nil, fmt.Errorf("failed to parse JavBus detail page: %w", err)
 	}
 
-	return s.parseDetailPage(doc, detailURL, id)
+	result, err := s.parseDetailPage(doc, detailURL, id)
+	if err == nil && !scraperutil.IsHTTPURL(id) && scraperutil.MovieIDsConflict(result.ID, id) {
+		return nil, models.NewScraperNotFoundError("JavBus", fmt.Sprintf("JavBus page is %s, not %s", result.ID, id))
+	}
+	return result, err
 }
 
 // ParseHTML parses a JavBus detail page from a goquery.Document.
@@ -328,7 +309,7 @@ func (s *scraper) parseDetailPage(doc *goquery.Document, sourceURL, fallbackID s
 	result.Series = extractInfoLinkValue(doc, []string{"シリーズ", "系列", "series"})
 	result.Description = extractDescription(doc)
 
-	result.Actresses = extractActresses(doc)
+	result.Actresses = extractActresses(doc, sourceURL)
 	result.Genres = extractGenres(doc)
 
 	result.CoverURL = imageutil.NormalizeDMMScreenshotURL(extractCoverURL(doc, sourceURL))
@@ -386,43 +367,24 @@ func (s *scraper) findDetailURL(html, base, id string) string {
 		return ""
 	}
 
-	targetID := scraperutil.NormalizeID(id)
-	var found string
-
-	doc.Find("a.movie-box[href]").EachWithBreak(func(_ int, sel *goquery.Selection) bool {
-		href, ok := sel.Attr("href")
-		if !ok || href == "" {
-			return true
-		}
-
-		candidateID := scraperutil.CleanString(sel.Find("date").First().Text())
-		title := scraperutil.CleanString(sel.AttrOr("title", ""))
-
-		if idsMatch(candidateID, targetID) || idsMatch(title, targetID) || idsMatch(href, targetID) {
-			found = scraperutil.ResolveURL(base, href)
-			return false
-		}
-		return true
-	})
-
-	if found != "" {
-		return found
-	}
-
-	// Fallback: if exactly one detail link is present, use it.
-	candidates := make([]string, 0, 1)
+	// Search results are fuzzy (BF-342 lists ABF-342 first; LUXU-593 lists
+	// LUXU-1593), so a card is taken only when its ID names the same title.
+	picker := scraperutil.NewMovieIDPicker(id)
 	doc.Find("a.movie-box[href]").Each(func(_ int, sel *goquery.Selection) {
 		href, ok := sel.Attr("href")
 		if !ok || href == "" {
 			return
 		}
-		candidates = append(candidates, scraperutil.ResolveURL(base, href))
-	})
-	if len(candidates) == 1 {
-		return candidates[0]
-	}
 
-	return ""
+		candidateID := scraperutil.CleanString(sel.Find("date").First().Text())
+		pathID := ""
+		if u, err := url.Parse(href); err == nil {
+			pathID = path.Base(strings.TrimRight(u.Path, "/"))
+		}
+		picker.Offer(scraperutil.ResolveURL(base, href), candidateID, pathID)
+	})
+	found, _ := picker.Pick()
+	return found
 }
 
 func extractInfoValue(doc *goquery.Document, labels []string) string {
@@ -487,7 +449,7 @@ func extractInfoLinkValue(doc *goquery.Document, labels []string) string {
 	return value
 }
 
-func extractActresses(doc *goquery.Document) []models.ActressInfo {
+func extractActresses(doc *goquery.Document, base string) []models.ActressInfo {
 	seen := map[string]bool{}
 	actresses := make([]models.ActressInfo, 0)
 
@@ -498,7 +460,11 @@ func extractActresses(doc *goquery.Document) []models.ActressInfo {
 		}
 		seen[name] = true
 
-		info := models.ActressInfo{ThumbURL: scraperutil.CleanString(thumb)}
+		thumb = scraperutil.CleanString(thumb)
+		if thumb != "" {
+			thumb = scraperutil.ResolveURL(base, thumb)
+		}
+		info := models.ActressInfo{ThumbURL: thumb}
 		if scraperutil.HasJapanese(name) {
 			info.JapaneseName = name
 		} else {
@@ -593,8 +559,13 @@ func extractCoverURL(doc *goquery.Document, base string) string {
 			continue
 		}
 		attr := "src"
-		if strings.Contains(sel, "href") {
+		switch {
+		case strings.Contains(sel, "[href]"):
 			attr = "href"
+		case strings.Contains(sel, "[data-src]"):
+			attr = "data-src"
+		case strings.Contains(sel, "[data-original]"):
+			attr = "data-original"
 		}
 		raw := scraperutil.CleanString(node.AttrOr(attr, ""))
 		if raw == "" {
@@ -699,14 +670,6 @@ func (s *scraper) applyLanguageToURL(rawURL string) string {
 
 	u.Path = "/" + strings.Join(parts, "/")
 	return u.String()
-}
-
-func idsMatch(candidate, targetNormalized string) bool {
-	if targetNormalized == "" {
-		return false
-	}
-	c := scraperutil.NormalizeID(candidate)
-	return c != "" && (c == targetNormalized || strings.Contains(c, targetNormalized) || strings.Contains(targetNormalized, c))
 }
 
 func isLikelyImageURL(raw string) bool {

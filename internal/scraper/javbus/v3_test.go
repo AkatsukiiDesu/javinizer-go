@@ -176,15 +176,6 @@ func TestApplyLanguageToURLV3(t *testing.T) {
 	})
 }
 
-// TestIdsMatchV3 tests idsMatch
-func TestIdsMatchV3(t *testing.T) {
-	// idsMatch normalizes the candidate and compares against a pre-normalized target
-	assert.True(t, idsMatch("IPX-123", "ipx123"))
-	assert.True(t, idsMatch("IPX123", "ipx123"))
-	assert.False(t, idsMatch("", "ipx123"))
-	assert.False(t, idsMatch("IPX-123", ""))
-}
-
 // TestIsLikelyImageURLV3 tests isLikelyImageURL
 func TestIsLikelyImageURLV3(t *testing.T) {
 	assert.True(t, isLikelyImageURL("https://example.com/image.jpg"))
@@ -272,7 +263,7 @@ func TestExtractActressesV3(t *testing.T) {
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(html))
 	require.NoError(t, err)
 
-	actresses := extractActresses(doc)
+	actresses := extractActresses(doc, "")
 	assert.GreaterOrEqual(t, len(actresses), 1)
 }
 

@@ -12,6 +12,11 @@ config_version: 3
 # JAVINIZER_SETUP_TRUSTED_CIDRS to a comma-separated list of CIDRs.
 # Example: export JAVINIZER_SETUP_TRUSTED_CIDRS="172.16.0.0/12"
 # This adds the given networks to the default loopback-only allowlist.
+#
+# To allow private/LAN HTTP proxy profiles (e.g. Gluetun/Privoxy on LAN or
+# Docker bridge) in Web UI proxy tests, set JAVINIZER_PROXY_TRUSTED_CIDRS to a
+# comma-separated list of CIDRs or IP addresses (default: unset / blocked).
+# Example: export JAVINIZER_PROXY_TRUSTED_CIDRS="192.168.1.0/24,172.16.0.0/12"
 
 # Interface language (i18n) preference shared by the Web UI and TUI.
 # - "auto" (default): Web UI uses browser preference, TUI uses OS locale.
@@ -108,6 +113,8 @@ scrapers:
         - dlgetchu
         - fc2
         - javstash
+        - xcity
+        - avchannel
     # NEW: Global scrape_actress default (opt-out behavior)
     scrape_actress: true
 
@@ -157,12 +164,14 @@ scrapers:
         user_agent: Javinizer (+https://github.com/javinizer/javinizer-go) # Scraper-friendly source, uses Javinizer UA by default
         respect_retry_after: true    # Respect Retry-After header from server
         # rate_limit: 0             # Delay between requests in milliseconds (0 = no delay)
-        # retry_count: 0            # Number of retries on failure (0 = no retries)
+        # retry_count: 0            # Retries after a connection failure or rate limit; a timed-out request is not retried (0 = no retries)
     dmm:
         enabled: false
         use_browser: true                # Enable browser for DMM streaming pages
         # scrape_actress: null          # Optional: inherit from global (true)
         # Or override: scrape_actress: false
+        # actress_thumb_from_db: false   # Reuse an actress thumbnail already stored in the local database
+        #                                # before probing DMM for one (empty stored thumbnails are still probed)
         user_agent: ""
         use_flaresolverr: false
     libredmm:
@@ -170,6 +179,8 @@ scrapers:
         base_url: "https://www.libredmm.com"
     mgstage:
         enabled: false            # Opt-in: requires age verification cookie (adc=1)
+        # fallback_only: false    # Query only when no other scraper found the title (any scraper accepts this);
+        #                         # saves MGStage's prefix guessing for titles other sources already have
     # JavLibrary requires FlareSolverr for Cloudflare bypass.
     # Configure flaresolverr at scrapers.flaresolverr or at scraper level.
     javlibrary:
@@ -239,6 +250,16 @@ scrapers:
         api_key: "" # API key for authentication (or set JAVSTASH_API_KEY env var)
         base_url: "https://javstash.org/graphql"
         language: en # en | ja
+    # Image-only sources: they return a cover/poster only when it is larger
+    # than the usual DMM package images, and no other metadata. To prefer them,
+    # list them first in metadata.priority.cover_url / poster_url, e.g.
+    # cover_url: [xcity, avchannel, r18dev, dmm].
+    xcity:
+        enabled: false # High-res package scans (front 1778x2521, spread 3557x2521 for many ~2018+ titles)
+        base_url: "https://xcity.jp"
+    avchannel:
+        enabled: false # Larger covers (about 1280px wide) for some older titles
+        base_url: "https://www.av-channel.com"
 metadata:
     # Per-field priorities default to inherit `scrapers.priority` (empty []).
     # A non-empty list here locks the field to those scrapers exclusively with
@@ -466,6 +487,17 @@ output:
     # Max height in pixels for cropped posters. 0 = no cap (preserve source resolution).
     # When a cropped poster exceeds this height, it is downscaled preserving aspect ratio.
     max_poster_height: 0
+    # Limits for downloaded cover, poster and extrafanart images. 0 = no limit.
+    # Images larger than max_image_width x max_image_height are scaled down
+    # proportionally; images larger than max_image_size_kb are re-encoded. Either
+    # way the image is encoded once as JPEG at image_quality. Choose the limits so
+    # that the resolution cap at this quality lands under the size cap. A size-only
+    # re-encode that would not come out smaller keeps the original. Posters cropped
+    # from a cover are fitted to these limits too.
+    max_image_width: 0
+    max_image_height: 0
+    max_image_size_kb: 0
+    image_quality: 85
     # Automatic fallback only; native posters and manual crops are unchanged.
     # legacy: existing behavior; center: centered 2:3 crop; fit: full image with dark padding.
     poster_fallback_mode: legacy

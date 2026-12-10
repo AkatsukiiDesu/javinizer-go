@@ -5,9 +5,11 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/spf13/cobra"
+
+	"github.com/javinizer/javinizer-go/internal/commandutil"
 	"github.com/javinizer/javinizer-go/internal/config"
 	"github.com/javinizer/javinizer-go/internal/logging"
-	"github.com/spf13/cobra"
 )
 
 // NewCommand creates the config CLI command and its subcommands.
@@ -36,16 +38,16 @@ For legacy configs (v0, v1, v2), this will:
 
 For current configs, this is a no-op.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			configPath := filepath.Join("configs", "config.yaml")
-			if envPath := os.Getenv("JAVINIZER_CONFIG"); envPath != "" {
-				configPath = envPath
+			configPath := commandutil.ResolveConfigPath(cmd)
+			if configPath == "" {
+				configPath = filepath.Join("configs", "config.yaml")
 			}
 
 			if _, err := os.Stat(configPath); os.IsNotExist(err) {
 				return fmt.Errorf("config file not found: %s", configPath)
 			}
 
-			cfg, err := config.Load(configPath)
+			cfg, err := config.LoadForMigration(configPath)
 			if err != nil {
 				return fmt.Errorf("failed to load config: %w", err)
 			}
@@ -102,7 +104,7 @@ For current configs, this is a no-op.`,
 				fmt.Printf("✓ Backup created: %s\n", ctx.BackupPath)
 			}
 
-			if err := config.Save(cfg, configPath); err != nil {
+			if err := config.SaveFresh(cfg, configPath); err != nil {
 				return fmt.Errorf("failed to save migrated config: %w", err)
 			}
 

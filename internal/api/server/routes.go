@@ -25,13 +25,13 @@ import (
 	"github.com/javinizer/javinizer-go/internal/api/jobs"
 	"github.com/javinizer/javinizer-go/internal/api/middleware"
 	"github.com/javinizer/javinizer-go/internal/api/movie"
+	"github.com/javinizer/javinizer-go/internal/api/profile"
 	"github.com/javinizer/javinizer-go/internal/api/r18devdump"
 	"github.com/javinizer/javinizer-go/internal/api/realtime"
 	"github.com/javinizer/javinizer-go/internal/api/system"
 	"github.com/javinizer/javinizer-go/internal/api/temp"
 	"github.com/javinizer/javinizer-go/internal/api/token"
 	apiversion "github.com/javinizer/javinizer-go/internal/api/version"
-	historypkg "github.com/javinizer/javinizer-go/internal/history"
 	"github.com/javinizer/javinizer-go/internal/logging"
 
 	webui "github.com/javinizer/javinizer-go/web"
@@ -44,10 +44,12 @@ type webUIAssets struct {
 	uiAvailable bool
 }
 
+var webUIDistFS = webui.DistFS
+
 func loadWebUIAssets() webUIAssets {
 	assets := webUIAssets{}
 
-	distFS, distErr := webui.DistFS()
+	distFS, distErr := webUIDistFS()
 	if distErr != nil {
 		logging.Warnf("Web UI assets unavailable: %v", distErr)
 		return assets
@@ -120,7 +122,7 @@ func registerDocumentationRoutes(router *gin.Engine) {
 func registerCoreRoutes(router *gin.Engine, rt *core.APIRuntime) {
 	system.RegisterCoreRoutes(router, rt)
 	rt.EnsureRuntime()
-	realtime.RegisterRoutes(router, rt, auth.RequireTokenOrSession(rt.Deps()))
+	realtime.RegisterRoutes(router, rt, auth.RequireTokenOrSession(rt))
 }
 
 func registerAPIV1Routes(router *gin.Engine, rt *core.APIRuntime) {
@@ -130,12 +132,11 @@ func registerAPIV1Routes(router *gin.Engine, rt *core.APIRuntime) {
 	auth.RegisterPublicRoutes(v1, rt)
 
 	protected := v1.Group("")
-	protected.Use(auth.RequireTokenOrSession(deps))
+	protected.Use(auth.RequireTokenOrSession(rt))
 	protected.Use(middleware.InstallEnvironmentInjector(deps.CoreDeps))
 
 	var rateLimiter *middleware.IPRateLimiter
 	apiCfg := rt.GetAPIConfig()
-	secCfg := apiCfg.SecurityConfig()
 	if rpm := apiCfg.RateLimitRPM; rpm > 0 {
 		rateLimiter = middleware.NewIPRateLimiter(rate.Every(time.Minute/time.Duration(rpm)), rpm)
 	}
@@ -147,41 +148,36 @@ func registerAPIV1Routes(router *gin.Engine, rt *core.APIRuntime) {
 	genreDeps := genre.NewGenreDeps(deps.Repos.ReplacementRepos, deps.Repos.TranslationRepos)
 	genreDeps.ConfigStore = genre.NewRuntimeGenreConfigStore(rt, deps.ConfigFile)
 	genreInvalidateCaches := core.InvalidateWorkflowCachesOnRuntime(rt)
-	// History handlers call the repository directly — no intermediate service needed.
 	jobsDeps := jobs.NewJobDeps(deps.Repos.JobRepo, deps.Repos.BatchFileOpRepo, deps.JobStore, deps.Reverter, deps.EventEmitter, apiCfg.AllowRevert)
-	// Per W-3: the factory must always be available when the API layer runs
-	// (API server starts after bootstrapping). If PosterGen is nil, pass nil
-	// rather than constructing a new one outside the factory.
-	posterGenForMovie := rt.GetPosterGen()
-	if posterGenForMovie == nil {
+	jobsDeps.AllowRevertFn = func() bool { return rt.GetAPIConfig().AllowRevert }
+	if rt.GetPosterGen() == nil {
 		logging.Error("registerAPIV1Routes: workflow factory PosterGen is nil — poster generation will be unavailable")
 	}
 	movieDeps := movie.NewMovieDeps(deps.Repos.MovieRepo,
 		movie.WithWorkflow(rt.GetWorkflow),
 		movie.WithOfflineEvidence(rt.BeginOfflineScrapeEvidence),
-		movie.WithAllowedDirs(secCfg.AllowedDirectories),
-		movie.WithPosterGen(posterGenForMovie),
-		movie.WithRequestTimeoutFn(func() time.Duration { return rt.GetAPIConfig().RequestTimeout }),
+		movie.WithSecurityConfigFn(func() *core.SecurityNarrowConfig { return rt.GetAPIConfig().SecurityConfig() }),
+		movie.WithPosterGenFn(rt.GetPosterGen),
 		movie.WithHistoryRepo(deps.Repos.HistoryRepo),
 	)
 	tokenSvc := token.NewTokenService(deps.Repos.ApiTokenRepo)
 
 	movie.RegisterRoutes(writeProtected, movieDeps)
-	actress.RegisterRoutes(protected, actressDeps)
+	actress.RegisterRoutes(protected, writeProtected, actressDeps)
 	genre.RegisterRoutes(writeProtected, genreDeps, genreInvalidateCaches)
-	system.RegisterRoutes(protected, rt)
+	system.RegisterRoutes(protected, writeProtected, rt)
 	apiversion.RegisterRoutes(protected, deps)
-	desktop.RegisterRoutes(protected, deps)
+	desktop.RegisterRoutes(protected, writeProtected, deps)
 	file.RegisterRoutes(writeProtected, rt)
 	batch.RegisterRoutes(writeProtected, rt)
-	historyLogger := historypkg.NewLogger(deps.Repos.HistoryRepo)
-	history.RegisterRoutes(protected, deps.Repos.HistoryRepo, historyLogger)
-	jobs.RegisterRoutes(protected, jobsDeps)
+	history.RegisterRoutes(protected, writeProtected, deps.Repos.HistoryRepo)
+	jobs.RegisterRoutes(protected, writeProtected, jobsDeps)
 	events.RegisterRoutes(protected, deps.Repos.EventRepo)
 	temp.RegisterRoutes(protected, rt)
 	token.RegisterRoutes(protected, writeProtected, tokenSvc)
 	r18devdump.RegisterRoutes(protected, writeProtected, rt)
 	actresssync.RegisterRoutes(protected, writeProtected, rt)
+	profile.RegisterRoutes(protected, writeProtected, rt)
 }
 
 func registerStaticWebRoutes(router *gin.Engine, assets webUIAssets) {

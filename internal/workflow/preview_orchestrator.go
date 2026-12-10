@@ -41,7 +41,6 @@ type previewOrchImpl struct {
 	nfoNameCfg     nfo.NFONameConfig
 	templateEngine template.EngineInterface
 	pathResolver   *downloader.MediaPathResolver
-	nfoIface       nfo.NFOFieldMerger
 	logger         logging.Logger
 }
 
@@ -53,7 +52,6 @@ func newPreviewOrchestrator(
 	previewCfg PreviewConfig,
 	nfoNameCfg nfo.NFONameConfig,
 	templateEngine template.EngineInterface,
-	nfoIface nfo.NFOFieldMerger,
 	logger logging.Logger,
 ) previewOrchestrator {
 	if templateEngine == nil {
@@ -66,7 +64,6 @@ func newPreviewOrchestrator(
 		nfoNameCfg:     nfoNameCfg,
 		templateEngine: templateEngine,
 		pathResolver:   pathResolverFromConfig(previewCfg.PathCfg, templateEngine),
-		nfoIface:       nfoIface,
 		logger:         logger,
 	}
 }
@@ -161,9 +158,11 @@ func (o *previewOrchImpl) Execute(ctx context.Context, cmd PreviewCmd) (*Preview
 			if os.IsNotExist(sourceErr) {
 				continue
 			}
-			plan, err := strategy.Plan(match, movie, destination, false)
-			// Plan does not accept a context. Let an in-flight call finish, but
-			// do not inspect its result or the filesystem after cancellation.
+			fileEncoding := organizer.DetectPathEncodingInfo(match.Path, destination)
+			planMatch := match
+			planMatch.Path = fileEncoding.PrepareMatchPath(match.Path)
+			planDest := fileEncoding.PrepareDestination(destination)
+			plan, err := strategy.Plan(planMatch, movie, planDest, false)
 			select {
 			case <-ctx.Done():
 				return &PreviewResult{OperationMode: operationMode}, nil
@@ -172,7 +171,7 @@ func (o *previewOrchImpl) Execute(ctx context.Context, cmd PreviewCmd) (*Preview
 			if err != nil {
 				return nil, err
 			}
-			encoded := plan.EncodePaths(encodingInfo)
+			encoded := plan.EncodePaths(fileEncoding)
 			containerCollision := videoContainerCollision(o.fs, plan, match.Path, encoded.TargetPath)
 			select {
 			case <-ctx.Done():
@@ -254,7 +253,7 @@ func (o *previewOrchImpl) resolveMediaPaths(
 	var nfoPath string
 	var nfoPaths []string
 	if !skipNFO {
-		nfoPath, nfoPaths = generateNFOPaths(movie, fileResults, o.nfoNameCfg, o.previewCfg.NFOPerFile, o.previewCfg.NFOEnabled, o.nfoIface, folderPath)
+		nfoPath, nfoPaths = generateNFOPaths(movie, fileResults, o.nfoNameCfg, o.previewCfg.NFOPerFile, o.previewCfg.NFOEnabled, o.templateEngine, folderPath)
 	}
 
 	var posterPath, fanartPath string
@@ -317,8 +316,8 @@ func (o *previewOrchImpl) executePreview(
 ) *PreviewResult {
 	preparedDest := encodingInfo.PrepareDestination(destination)
 
-	// Step 1: Compute plans.
 	var primaryPlan *organizer.OrganizePlan
+	primaryEncoding := encodingInfo
 	videoFiles := make([]string, 0, len(fileResults))
 
 	for _, result := range fileResults {
@@ -329,10 +328,12 @@ func (o *previewOrchImpl) executePreview(
 			continue
 		}
 
+		fileEncoding := organizer.DetectPathEncodingInfo(result.Path, destination)
 		match := result
-		match.Path = encodingInfo.PrepareMatchPath(match.Path)
+		match.Path = fileEncoding.PrepareMatchPath(match.Path)
+		fileDest := fileEncoding.PrepareDestination(destination)
 
-		plan, err := strategy.Plan(match, movie, preparedDest, false)
+		plan, err := strategy.Plan(match, movie, fileDest, false)
 		if err != nil {
 			resolveLogger(o.logger).Warnf("Preview: strategy.Plan failed for %s: %v", result.Path, err)
 			continue
@@ -340,9 +341,10 @@ func (o *previewOrchImpl) executePreview(
 
 		if primaryPlan == nil {
 			primaryPlan = plan
+			primaryEncoding = fileEncoding
 		}
 
-		encoded := plan.EncodePaths(encodingInfo)
+		encoded := plan.EncodePaths(fileEncoding)
 		videoFiles = append(videoFiles, encoded.TargetPath)
 	}
 
@@ -388,7 +390,7 @@ func (o *previewOrchImpl) executePreview(
 	// Every successful planning path above supplies and encodes a plan;
 	// failed fallback planning returns before media resolution.
 	// Step 2: Resolve media paths.
-	encoded := primaryPlan.EncodePaths(encodingInfo)
+	encoded := primaryPlan.EncodePaths(primaryEncoding)
 	mediaPaths := o.resolveMediaPaths(movie, fileResults, primaryPlan, encoded, videoFiles, operationMode, skipNFO, skipDownload)
 
 	// Step 3: Validate path lengths and build result.

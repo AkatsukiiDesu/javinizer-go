@@ -9,6 +9,7 @@ import (
 	"image/jpeg"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -61,6 +62,14 @@ func (f *pr260ArtifactCreateFailureFS) Create(name string) (afero.File, error) {
 	return f.Fs.Create(name)
 }
 
+func (f *pr260ArtifactCreateFailureFS) OpenFile(name string, flag int, perm os.FileMode) (afero.File, error) {
+	if f.fail && flag&os.O_CREATE != 0 && strings.Contains(filepath.Base(name), ".nfo") {
+		f.fail = false
+		return nil, errors.New("pr260 injected artifact create failure")
+	}
+	return f.Fs.OpenFile(name, flag, perm)
+}
+
 func pr260ArtifactDB(t *testing.T) (*database.DB, string) {
 	t.Helper()
 	dsn := filepath.Join(t.TempDir(), "pr260-artifact.sqlite")
@@ -98,7 +107,7 @@ func pr260RealApply(fs afero.Fs, movie *models.Movie, media organizer.MediaForma
 	if posterClient != nil {
 		dl = downloader.NewDownloader(posterClient, fs, &downloader.Config{DownloadPoster: true, MediaFormatConfig: media}, engine)
 	}
-	return newApplyOrchestrator(fs, org, dl, gen, nil, ApplyConfig{NFONameCfg: nameCfg}, engine, noOpRevertLog{}, nil, nil)
+	return newApplyOrchestrator(fs, org, dl, gen, ApplyConfig{NFONameCfg: nameCfg}, engine, noOpRevertLog{}, nil, nil)
 }
 
 func TestPR260RealArtifactInterleavingDoesNotPublishStaleOutputs(t *testing.T) {

@@ -38,7 +38,6 @@ func TestRescrapeUnpublishedFailuresPreserveCommittedResult(t *testing.T) {
 			rm.commitErr = tc.commitErr
 			inputs := makeRescrapeInputs(tc.wf)
 			inputs.ResultMap = rm
-			inputs.Finder = resultstore.New(1, []string{file})
 			inputs.Fs = afero.NewMemMapFs()
 			inputs.HistoryRepo = db.Repositories().HistoryRepo
 
@@ -175,7 +174,7 @@ func TestOrganizeRecoveryWarningSurvivesHistoryRoundTrip(t *testing.T) {
 	movie := &models.Movie{ID: "RECOVERY-001"}
 	result := &workflow.ApplyResult{Movie: movie, PublicationFinalized: true, RecoveryWarning: warning, VideoOutcome: "replaced", OrganizeResult: &organizer.OrganizeResult{NewPath: "/synthetic/output.mp4", Warnings: []string{"backup retained"}}}
 	inputs := applyPhaseInputs{JobID: "recovery-history", HistoryRepo: repo, OperationMode: "organize"}
-	auditOrganizeSuccess(inputs, movie, "/synthetic/input.mp4", result, ApplyPhaseConfig{})
+	auditApply(inputs, ApplyPhaseConfig{}, movie, "/synthetic/input.mp4", result, nil)
 	records, err := repo.FindByBatchJobID(t.Context(), inputs.JobID.String())
 	require.NoError(t, err)
 	require.Len(t, records, 1)

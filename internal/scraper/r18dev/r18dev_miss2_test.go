@@ -352,9 +352,7 @@ func TestResolveDownloadProxyForHost_Miss2_Subdomain(t *testing.T) {
 	downloadProxy := &models.ProxyConfig{Enabled: true}
 	overrideProxy := &models.ProxyConfig{Enabled: true}
 	s := &scraper{
-		downloadProxy: downloadProxy,
-		proxyOverride: overrideProxy,
-		settings:      models.ScraperSettings{DownloadProxy: downloadProxy, Proxy: overrideProxy},
+		settings: models.ScraperSettings{DownloadProxy: downloadProxy, Proxy: overrideProxy},
 	}
 	dp, op, ok := s.ResolveDownloadProxyForHost("api.r18.dev")
 	assert.True(t, ok)
@@ -438,6 +436,7 @@ func TestDoRequestWithRetryCtx_Miss2_RespectRetryAfter(t *testing.T) {
 		client:            client,
 		maxRetries:        2,
 		respectRetryAfter: true,
+		retryBackoffBase:  time.Millisecond,
 		rateLimiter:       ratelimit.NewLimiter(0),
 	}
 
@@ -651,4 +650,20 @@ func TestSelectLocalizedString_Miss2(t *testing.T) {
 func TestGetPreferredString_Miss2(t *testing.T) {
 	assert.Equal(t, "preferred", getPreferredString("preferred", "fallback"))
 	assert.Equal(t, "fallback", getPreferredString("", "fallback"))
+}
+
+func TestResolveByContentIDVariations_Non404NonAbortableStatusCountsAsFailed(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "dvd_id=") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer server.Close()
+
+	s := newR18TestScraper(server, true, "en")
+	cid, err := s.resolveByContentIDVariations(context.Background(), "ZZZ-999")
+	require.NoError(t, err)
+	assert.Empty(t, cid)
 }

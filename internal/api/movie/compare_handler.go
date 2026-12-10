@@ -1,7 +1,6 @@
 package movie
 
 import (
-	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -50,11 +49,7 @@ func compareNFO(deps MovieDeps) gin.HandlerFunc {
 			return
 		}
 
-		// Get allowed directories from service for path validation
-		allowedDirs := deps.getAllowedDirs()
-
-		// Validate the NFO path against security constraints
-		validatedPath, err := validateNFOPath(req.NFOPath, allowedDirs)
+		validatedPath, err := validateNFOPathWithSecurity(req.NFOPath, deps.getSecurityConfig())
 		if err != nil {
 			if errors.Is(err, ErrNFONotFound) {
 				c.JSON(http.StatusNotFound, contracts.ErrorResponse{Error: err.Error()})
@@ -86,13 +81,6 @@ func compareNFO(deps MovieDeps) gin.HandlerFunc {
 		}
 
 		compareCtx := c.Request.Context()
-		if deps.RequestTimeoutFn != nil {
-			if rt := deps.RequestTimeoutFn(); rt > 0 {
-				var cancel context.CancelFunc
-				compareCtx, cancel = context.WithTimeout(compareCtx, rt)
-				defer cancel()
-			}
-		}
 		result, err := wf.Compare(compareCtx, workflow.CompareCmd{
 			MovieID:          movieID,
 			NFOPath:          validatedPath,
@@ -113,6 +101,8 @@ func compareNFO(deps MovieDeps) gin.HandlerFunc {
 				c.JSON(http.StatusBadRequest, contracts.ErrorResponse{Error: err.Error()})
 			case errors.Is(err, workflow.ErrNFOParseFailed):
 				c.JSON(http.StatusInternalServerError, contracts.ErrorResponse{Error: "Failed to parse NFO file"})
+			case errors.Is(err, workflow.ErrScrapeUnavailable):
+				c.JSON(http.StatusGatewayTimeout, contracts.ErrorResponse{Error: "No scraped data available for comparison: scrapers timed out or were unreachable"})
 			case errors.Is(err, workflow.ErrScrapeFailed), errors.Is(err, workflow.ErrScrapeNoResult):
 				c.JSON(http.StatusNotFound, contracts.ErrorResponse{Error: "No scraped data available for comparison"})
 			case errors.Is(err, workflow.ErrMergeFailed):

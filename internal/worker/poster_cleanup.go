@@ -12,6 +12,7 @@ import (
 
 	"github.com/javinizer/javinizer-go/internal/logging"
 	"github.com/javinizer/javinizer-go/internal/models"
+	"github.com/javinizer/javinizer-go/internal/poster"
 	"github.com/javinizer/javinizer-go/internal/worker/fscase"
 	"github.com/spf13/afero"
 )
@@ -109,17 +110,7 @@ func writeCommitToken(fs afero.Fs, commitPath, id string, genSHA map[string]stri
 	if sha, ok := genSHA[id+jpgExtension]; ok {
 		meta.CropSHA = sha
 	}
-	// static lap — Marshal of this struct cannot fail; no error arm needed.
-	payload, _ := json.Marshal(meta)
-	tmp := commitPath + ".tmp"
-	if wErr := afero.WriteFile(fs, tmp, payload, 0o644); wErr != nil {
-		return fmt.Errorf("commit token write %s: %w", commitPath, wErr)
-	}
-	if rErr := fs.Rename(tmp, commitPath); rErr != nil {
-		_ = fs.Remove(tmp)
-		return fmt.Errorf("commit token rename %s: %w", commitPath, rErr)
-	}
-	return nil
+	return poster.WriteWitnessAtomic(fs, commitPath, "commit token", meta)
 }
 
 // had=true so later cleanup never treats the leg as op-created.
@@ -131,7 +122,7 @@ func parkCanonicalPosterPair(fs afero.Fs, dir, id string, prevRev uint64) *rescr
 	// codex P1 (@poster_cleanup): park paths derive directly from the ID —
 	// isSafePosterFileID gates filepath construction, NOT the scraper-shaped
 
-	if !isSafePosterFileID(id) {
+	if !poster.IsSafePosterFileID(id) {
 		logging.Warnf("rescrape pair backup skipped: unsafe poster ID %q", id)
 		return b
 	}
@@ -162,13 +153,11 @@ func parkCanonicalPosterPair(fs afero.Fs, dir, id string, prevRev uint64) *rescr
 	// CompleteRescrape leaves canon = uncommitted bytes).
 	payload, _ := json.Marshal(inFlightMeta{PosterID: id, PrevRevision: prevRev})
 	if mErr := afero.WriteFile(b.fs, b.markerPath, payload, 0o644); mErr != nil {
-		// codex cloud P2: an UNWRITABLE sentinel means generation would run
-		// unfenced — crop/download admission would see neither marker nor a
-		// parked leg between key release and CAS commit. Refuse like any
-		// failed park.
-		logging.Warnf("in-flight marker write %s: %v — refusing generation", b.markerPath, mErr)
+		markerPath := b.markerPath
+		logging.Warnf("in-flight marker write %s: %v — refusing generation", markerPath, mErr)
 		b.markerPath = ""
-		b.parkErr = fmt.Errorf("in-flight marker write %s: %w", b.markerPath, mErr)
+		b.parkErr = fmt.Errorf("in-flight marker write %s: %w", markerPath, mErr)
+		return b
 	}
 	legs := []struct {
 		path string
@@ -339,7 +328,7 @@ func OrphanedPosterPaths(orphanedIDs []string, newMovieID string, tempDir string
 		// codex P1: orphaned IDs flow from committed scraper state that the
 		// poster manager's validation never rejected the COMMIT — a legacy
 		// "../victim" ID would join outside the job dir. Build nothing.
-		if !isSafePosterFileID(id) {
+		if !poster.IsSafePosterFileID(id) {
 			logging.Warnf("[Rescrape] orphan sweep skipped unsafe poster ID %q", id)
 			continue
 		}

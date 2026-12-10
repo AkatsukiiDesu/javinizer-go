@@ -2,21 +2,22 @@ package system
 
 import (
 	"context"
-
 	"encoding/json"
 	"fmt"
-	"github.com/javinizer/javinizer-go/internal/api/core"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/javinizer/javinizer-go/internal/httpclient"
-	"github.com/javinizer/javinizer-go/internal/models"
 
 	contracts "github.com/javinizer/javinizer-go/internal/api/contracts"
+	"github.com/javinizer/javinizer-go/internal/api/core"
+	"github.com/javinizer/javinizer-go/internal/httpclient"
+	"github.com/javinizer/javinizer-go/internal/models"
+	"github.com/javinizer/javinizer-go/internal/ssrf"
 )
 
 const maxTranslationAPIResponseSize = 10 * 1024 * 1024 // 10MB
@@ -51,7 +52,6 @@ type DeepLUsageRequest struct {
 // @Router /api/v1/translation/models [post]
 func getTranslationModels(deps *core.APIDeps) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		_ = deps
 		var req contracts.TranslationModelsRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
 			c.JSON(http.StatusBadRequest, contracts.ErrorResponse{Error: "Invalid request format"})
@@ -60,33 +60,34 @@ func getTranslationModels(deps *core.APIDeps) gin.HandlerFunc {
 
 		provider := strings.ToLower(strings.TrimSpace(req.Provider))
 		baseURL := strings.TrimSpace(req.BaseURL)
+		apiKey := resolveTranslationAPIKey(deps, provider, req.APIKey)
 
 		switch provider {
 		case "openai", "openai-compatible":
-			if !isValidHTTPURL(baseURL) {
+			if !isValidBaseHTTPURL(baseURL) {
 				c.JSON(http.StatusBadRequest, contracts.ErrorResponse{Error: "base_url must be a valid http(s) URL"})
 				return
 			}
-			if provider == "openai" && strings.TrimSpace(req.APIKey) == "" {
+			if provider == "openai" && apiKey == "" {
 				c.JSON(http.StatusBadRequest, contracts.ErrorResponse{Error: "api_key is required for model discovery"})
 				return
 			}
-			models, err := fetchOpenAICompatibleModels(c.Request.Context(), baseURL, req.APIKey)
+			models, err := fetchOpenAICompatibleModels(c.Request.Context(), baseURL, apiKey)
 			if err != nil {
 				c.JSON(http.StatusBadGateway, contracts.ErrorResponse{Error: "Failed to fetch models: " + err.Error()})
 				return
 			}
 			c.JSON(http.StatusOK, contracts.TranslationModelsResponse{Models: models})
 		case "anthropic":
-			if !isValidHTTPURL(baseURL) {
+			if !isValidBaseHTTPURL(baseURL) {
 				c.JSON(http.StatusBadRequest, contracts.ErrorResponse{Error: "base_url must be a valid http(s) URL"})
 				return
 			}
-			if strings.TrimSpace(req.APIKey) == "" {
+			if apiKey == "" {
 				c.JSON(http.StatusBadRequest, contracts.ErrorResponse{Error: "api_key is required for model discovery"})
 				return
 			}
-			models, err := fetchAnthropicModels(c.Request.Context(), baseURL, req.APIKey)
+			models, err := fetchAnthropicModels(c.Request.Context(), baseURL, apiKey)
 			if err != nil {
 				c.JSON(http.StatusBadGateway, contracts.ErrorResponse{Error: "Failed to fetch models: " + err.Error()})
 				return
@@ -109,7 +110,7 @@ func fetchOpenAICompatibleModels(ctx context.Context, baseURL, apiKey string) ([
 	httpReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(apiKey))
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 20 * time.Second}
+	client := newTranslationHTTPClient(20 * time.Second)
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		return nil, err
@@ -167,7 +168,7 @@ func fetchAnthropicModels(ctx context.Context, baseURL, apiKey string) ([]string
 	httpReq.Header.Set("anthropic-version", "2023-06-01")
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 20 * time.Second}
+	client := newTranslationHTTPClient(20 * time.Second)
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		return nil, err
@@ -227,7 +228,6 @@ func fetchAnthropicModels(ctx context.Context, baseURL, apiKey string) ([]string
 // @Router /api/v1/translation/deepl/usage [post]
 func getDeepLUsage(deps *core.APIDeps) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		_ = deps
 		var req DeepLUsageRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
 			c.JSON(http.StatusBadRequest, contracts.ErrorResponse{Error: "Invalid request format"})
@@ -250,15 +250,12 @@ func getDeepLUsage(deps *core.APIDeps) gin.HandlerFunc {
 			} else {
 				baseURL = "https://api-free.deepl.com"
 			}
-		} else if !isValidHTTPURL(baseURL) {
-			// Validate user-supplied base_url before forwarding it upstream to
-			// prevent SSRF and avoid masking bad input as a 502. Mirrors the
-			// validation used by getTranslationModels.
+		} else if !isValidBaseHTTPURL(baseURL) {
 			c.JSON(http.StatusBadRequest, contracts.ErrorResponse{Error: "base_url must be a valid http(s) URL"})
 			return
 		}
 
-		apiKey := strings.TrimSpace(req.APIKey)
+		apiKey := resolveTranslationAPIKey(deps, "deepl", req.APIKey)
 		if apiKey == "" {
 			c.JSON(http.StatusBadRequest, contracts.ErrorResponse{Error: "api_key is required"})
 			return
@@ -274,6 +271,29 @@ func getDeepLUsage(deps *core.APIDeps) gin.HandlerFunc {
 	}
 }
 
+func resolveTranslationAPIKey(deps *core.APIDeps, provider, requestedKey string) string {
+	trimmed := strings.TrimSpace(requestedKey)
+	if trimmed != models.RedactedValue {
+		return trimmed
+	}
+	if deps == nil || deps.CoreDeps == nil || !deps.CoreDeps.HasConfig() {
+		return ""
+	}
+	cfg := deps.CoreDeps.GetConfig()
+	switch provider {
+	case "openai":
+		return strings.TrimSpace(cfg.Metadata.Translation.OpenAI.APIKey)
+	case "openai-compatible":
+		return strings.TrimSpace(cfg.Metadata.Translation.OpenAICompatible.APIKey)
+	case "anthropic":
+		return strings.TrimSpace(cfg.Metadata.Translation.Anthropic.APIKey)
+	case "deepl":
+		return strings.TrimSpace(cfg.Metadata.Translation.DeepL.APIKey)
+	default:
+		return ""
+	}
+}
+
 func fetchDeepLUsage(ctx context.Context, baseURL, apiKey string) (*DeepLUsageResponse, error) {
 	endpoint := baseURL + "/v2/usage"
 
@@ -284,7 +304,7 @@ func fetchDeepLUsage(ctx context.Context, baseURL, apiKey string) (*DeepLUsageRe
 	httpReq.Header.Set("Authorization", "DeepL-Auth-Key "+strings.TrimSpace(apiKey))
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := newTranslationHTTPClient(15 * time.Second)
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		return nil, err
@@ -298,7 +318,7 @@ func fetchDeepLUsage(ctx context.Context, baseURL, apiKey string) (*DeepLUsageRe
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("deepl returned status %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("deepl returned status %d", resp.StatusCode)
 	}
 
 	var decoded DeepLUsageResponse
@@ -307,4 +327,40 @@ func fetchDeepLUsage(ctx context.Context, baseURL, apiKey string) (*DeepLUsageRe
 	}
 
 	return &decoded, nil
+}
+
+func isValidBaseHTTPURL(rawURL string) bool {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return false
+	}
+	return parsed.User == nil && parsed.RawQuery == "" && parsed.Fragment == ""
+}
+
+func newTranslationHTTPClient(timeout time.Duration) *http.Client {
+	var rt http.RoundTripper
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport := base.Clone()
+		transport.Proxy = nil
+		ssrf.WrapTransportWithAllowedCIDRs(transport, proxyTrustedCIDRs(), timeout)
+		rt = transport
+	} else {
+		rt = http.DefaultTransport
+	}
+	return &http.Client{
+		Transport: rt,
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return fmt.Errorf("SSRF blocked: non-http(s) redirect scheme %q", req.URL.Scheme)
+			}
+			if len(via) >= 10 {
+				return fmt.Errorf("SSRF blocked: too many redirects (>10)")
+			}
+			return nil
+		},
+	}
 }

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -450,6 +451,13 @@ func startTestForwardProxy(t *testing.T) *httptest.Server {
 		if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
 			targetURL = r.URL.String()
 		}
+		if parsed, parseErr := url.Parse(targetURL); parseErr == nil && parsed.Port() != "" {
+			switch parsed.Hostname() {
+			case "8.8.8.8", "93.184.216.34":
+				parsed.Host = "127.0.0.1:" + parsed.Port()
+				targetURL = parsed.String()
+			}
+		}
 
 		req, err := http.NewRequest(r.Method, targetURL, r.Body)
 		if err != nil {
@@ -588,6 +596,7 @@ func TestTestProxy(t *testing.T) {
 }
 
 func TestGetTranslationModels(t *testing.T) {
+	t.Setenv(proxyTrustedCIDRsEnv, "127.0.0.1/32")
 	t.Run("success openai-compatible models", func(t *testing.T) {
 		upstream := ssrffixture.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			assert.Equal(t, "/models", r.URL.Path)
@@ -755,6 +764,7 @@ func TestGetTranslationModels(t *testing.T) {
 }
 
 func TestGetDeepLUsage(t *testing.T) {
+	t.Setenv(proxyTrustedCIDRsEnv, "127.0.0.1/32")
 	t.Run("success free mode", func(t *testing.T) {
 		upstream := ssrffixture.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			assert.Equal(t, "/v2/usage", r.URL.Path)
@@ -1037,7 +1047,7 @@ func TestGetAvailableScrapers_OptionsValidation(t *testing.T) {
 
 	require.Len(t, response.Scrapers, 1)
 	scraper := response.Scrapers[0]
-	require.Len(t, scraper.Options, 9)
+	require.Len(t, scraper.Options, 10)
 
 	// Test scrape_actress option
 	var scrapeActressOpt *contracts.ScraperOption

@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
+	"github.com/javinizer/javinizer-go/internal/logging"
 	"github.com/javinizer/javinizer-go/internal/models"
 	"gorm.io/gorm"
 )
@@ -246,29 +248,16 @@ func (u *MovieUpserter) upsertWithDisplayTitle(ctx context.Context, movie *model
 				}
 			}
 
-			// Step 6: Reload with associations
-			var loaded models.Movie
-			if err := tx.Preload("Actresses").Preload("Genres").Preload("Translations", func(db *gorm.DB) *gorm.DB { return db.Order("language ASC") }).First(&loaded, "content_id = ?", movie.ContentID).Error; err != nil {
-				return wrapDBErr("reload", fmt.Sprintf("movie %s", movie.ContentID), err)
-			}
-			if render == nil {
-				if err := invalidateChangedMovieRenderInputsTx(tx, beforeRender, []string{movie.ContentID}); err != nil {
-					return err
-				}
-				if err := tx.Model(&models.Movie{}).Select("render_dirty", "render_generation").Where("content_id = ?", movie.ContentID).First(&loaded).Error; err != nil {
-					return wrapDBErr("reload render state", fmt.Sprintf("movie %s", movie.ContentID), err)
-				}
-			}
 			if err := recomputeActressCandidateQuarantineTx(tx); err != nil {
 				return err
 			}
-			// Alias mutations from later credits can make an earlier exact-DMM
-			// candidate ambiguous only in the final global derivation. Reconcile
-			// that authoritative state last so no per-credit supersession can
-			// close the newly required evidence. The quarantine bit is already
-			// true, so recording the collision needs no second global pass.
 			if err := u.reconcileFinalCandidateCollisionsTx(tx, movie.ContentID); err != nil {
 				return err
+			}
+
+			var loaded models.Movie
+			if err := tx.Preload("Actresses").Preload("Genres").Preload("Translations", func(db *gorm.DB) *gorm.DB { return db.Order("language ASC") }).First(&loaded, "content_id = ?", movie.ContentID).Error; err != nil {
+				return wrapDBErr("reload", fmt.Sprintf("movie %s", movie.ContentID), err)
 			}
 			credits, err := NewMovieCreditRepository(u.repo.GetDB()).ListByMovieTx(tx, loaded.ContentID)
 			if err != nil {
@@ -276,19 +265,16 @@ func (u *MovieUpserter) upsertWithDisplayTitle(ctx context.Context, movie *model
 			}
 			loaded.Credits = credits
 			if render != nil {
-				// Render only after final identity/quarantine resolution. Updating
-				// this scalar here keeps the row and its returned snapshot atomic.
-				// Invalidate against the final title, never a provisional scrape title.
 				loaded.DisplayTitle = render(ctx, &loaded)
 				if err := tx.Model(&models.Movie{}).Where("content_id = ?", loaded.ContentID).UpdateColumn("display_title", loaded.DisplayTitle).Error; err != nil {
 					return wrapDBErr("update display title", fmt.Sprintf("movie %s", loaded.ContentID), err)
 				}
-				if err := invalidateChangedMovieRenderInputsTx(tx, beforeRender, []string{loaded.ContentID}); err != nil {
-					return err
-				}
-				if err := tx.Model(&models.Movie{}).Select("render_dirty", "render_generation").Where("content_id = ?", loaded.ContentID).First(&loaded).Error; err != nil {
-					return wrapDBErr("reload render state", fmt.Sprintf("movie %s", loaded.ContentID), err)
-				}
+			}
+			if err := invalidateChangedMovieRenderInputsTx(tx, beforeRender, []string{loaded.ContentID}); err != nil {
+				return err
+			}
+			if err := tx.Model(&models.Movie{}).Select("render_dirty", "render_generation").Where("content_id = ?", loaded.ContentID).First(&loaded).Error; err != nil {
+				return wrapDBErr("reload render state", fmt.Sprintf("movie %s", loaded.ContentID), err)
 			}
 			result = &loaded
 			return nil
@@ -326,6 +312,20 @@ func (u *MovieUpserter) resolveContentID(_ *gorm.DB, movie *models.Movie) error 
 // movie through its display/search ID or creating an ambiguous duplicate.
 var ErrMovieContentIDConflict = errors.New("scraped content ID conflicts with existing movie")
 
+var dmmPaddedContentIDRe = regexp.MustCompile(`^((?:[hn]_\d+|\d*))(t28|[a-z]+)0*(\d+)([a-z]*)$`)
+
+func sameDMMContentIDIgnoringPadding(a, b string) bool {
+	ma := dmmPaddedContentIDRe.FindStringSubmatch(strings.ToLower(strings.TrimSpace(a)))
+	if ma == nil {
+		return false
+	}
+	mb := dmmPaddedContentIDRe.FindStringSubmatch(strings.ToLower(strings.TrimSpace(b)))
+	if mb == nil {
+		return false
+	}
+	return ma[1] == mb[1] && ma[2] == mb[2] && ma[3] == mb[3] && ma[4] == mb[4]
+}
+
 // findExistingMovieTx looks up an existing movie by ContentID or ID.
 // A forced refresh with an explicit content identity rejects a mismatched fallback.
 // If found, it sets movie.ContentID and movie.CreatedAt from the existing record.
@@ -334,7 +334,8 @@ func (u *MovieUpserter) findExistingMovieTx(tx *gorm.DB, movie *models.Movie, re
 	var existing models.Movie
 	var existingFound bool
 
-	lookupID := movie.ContentID
+	incomingContentID := movie.ContentID
+	lookupID := incomingContentID
 	if expectedContentID != "" {
 		lookupID = expectedContentID
 	}
@@ -347,7 +348,11 @@ func (u *MovieUpserter) findExistingMovieTx(tx *gorm.DB, movie *models.Movie, re
 		}
 	}
 	if expectedContentID != "" {
-		if !existingFound || (requireExactContentID && movie.ContentID != expectedContentID) || (!requireExactContentID && movie.ID != existing.ID) {
+		samePaddedContentID := existingFound &&
+			existing.ID != "" &&
+			movie.ID == existing.ID &&
+			sameDMMContentIDIgnoringPadding(incomingContentID, expectedContentID)
+		if !existingFound || (requireExactContentID && incomingContentID != expectedContentID && !samePaddedContentID) || (!requireExactContentID && movie.ID != existing.ID) {
 			return false, fmt.Errorf("%w: request %s expected %s, received %s/%s", ErrMovieContentIDConflict, refreshMovieID, expectedContentID, movie.ContentID, movie.ID)
 		}
 		movie.ContentID = expectedContentID
@@ -360,7 +365,11 @@ func (u *MovieUpserter) findExistingMovieTx(tx *gorm.DB, movie *models.Movie, re
 		var conflicting models.Movie
 		query := tx.Select("content_id", "id")
 		if requireExactContentID || expectedContentID != "" {
-			query = query.Where("((id <> '' AND id IN ?) OR content_id = ?) AND content_id <> ?", []string{movie.ID, refreshMovieID}, refreshMovieID, movie.ContentID)
+			contentIDs := []string{refreshMovieID}
+			if incomingContentID != "" && incomingContentID != refreshMovieID {
+				contentIDs = append(contentIDs, incomingContentID)
+			}
+			query = query.Where("((id <> '' AND id IN ?) OR content_id IN ?) AND content_id <> ?", []string{movie.ID, refreshMovieID}, contentIDs, movie.ContentID)
 		} else {
 			query = query.Where("(id = ? OR content_id = ?) AND id <> ?", refreshMovieID, refreshMovieID, movie.ID)
 		}
@@ -396,7 +405,7 @@ func (u *MovieUpserter) findExistingMovieTx(tx *gorm.DB, movie *models.Movie, re
 // duplicate-key path was taken; leaves result nil for the normal create path.
 func (u *MovieUpserter) insertOrHandleDuplicateTx(tx *gorm.DB, movie *models.Movie, result **models.Movie) error {
 	if err := tx.Omit("Actresses", "Genres", "Translations").Create(movie).Error; err != nil {
-		if !errors.Is(err, gorm.ErrDuplicatedKey) {
+		if !IsDuplicateKey(err) {
 			return wrapDBErr("create", fmt.Sprintf("movie %s", movie.ContentID), err)
 		}
 
@@ -713,21 +722,25 @@ func (u *MovieUpserter) ensureGenresExistTx(tx *gorm.DB, genres []models.Genre) 
 	}
 
 	for i := range genres {
-		if found, ok := existingByName[genres[i].Name]; ok {
+		name := genres[i].Name
+		if found, ok := existingByName[name]; ok {
 			genres[i] = found
 			continue
 		}
 
-		if err := raceRetryCreate(tx, &genres[i], func(tx *gorm.DB) error {
-			var found models.Genre
-			if err := tx.Where("name = ?", genres[i].Name).First(&found).Error; err != nil {
-				return err
-			}
-			genres[i] = found
-			return nil
+		resolved := &genres[i]
+		if err := raceRetryCreate(tx, resolved, func(tx *gorm.DB) error {
+			// Reload into a fresh destination so GORM does not also query the
+			// incoming primary key, which may be the conflicting value.
+			resolved = new(models.Genre)
+			return tx.Where("name = ?", name).First(resolved).Error
 		}); err != nil {
 			return err
 		}
+
+		genres[i] = *resolved
+		// Later entries can resolve to the same genre name after metadata replacement.
+		existingByName[name] = *resolved
 	}
 
 	return nil
@@ -805,11 +818,24 @@ func (u *MovieUpserter) resolveActressGroup(tx *gorm.DB, actresses []models.Actr
 			// key; create a genuinely new record with an auto-assigned id instead of
 			// re-inserting with the stale PK (which could resurrect the row or merge
 			// onto a reused id). For DMM/JP/Name groups the id is already 0.
+			hadID := g.act.ID != 0
 			g.act.ID = 0
 			if err := raceRetryCreate(tx, g.act, func(tx *gorm.DB) error {
-				found, ok, findErr := lookupFn(tx, g.act)
-				if !ok {
+				var (
+					found   models.Actress
+					ok      bool
+					findErr error
+				)
+				if hadID {
+					found, ok, findErr = lookupActressByName(tx, g.act)
+				} else {
+					found, ok, findErr = lookupFn(tx, g.act)
+				}
+				if findErr != nil {
 					return findErr
+				}
+				if !ok {
+					return gorm.ErrRecordNotFound
 				}
 				previous := found
 				if u.mergeActressData(&found, *g.act) {
@@ -949,6 +975,17 @@ func (u *MovieUpserter) ensureActressesExistTx(tx *gorm.DB, actresses []models.A
 	return nil
 }
 
+// sameCreditedName reports whether two credits carry the same non-empty
+// credited name (romanized or Japanese), compared as normalized name keys so
+// case, spacing and character width do not matter.
+func sameCreditedName(a, b models.MovieCredit) bool {
+	same := func(x, y string) bool {
+		key := models.NormalizeActressNameKey(x)
+		return key != "" && key == models.NormalizeActressNameKey(y)
+	}
+	return same(a.CreditedName, b.CreditedName) || same(a.CreditedJapaneseName, b.CreditedJapaneseName)
+}
+
 func (u *MovieUpserter) persistCreditsTx(tx *gorm.DB, movie *models.Movie) error {
 	if movie.SkipCreditReconcile {
 		// Cache/no-cast refreshes retain the association from the transaction's
@@ -1032,6 +1069,19 @@ func (u *MovieUpserter) persistCreditsTx(tx *gorm.DB, movie *models.Movie) error
 			resolved, outcome = linked, ResolutionMatched
 		} else {
 			resolved, outcome, err = resolveActressIdentityDeferredTx(tx, &scraped, nil)
+			// One performer whose name matches several preserved identities
+			// must not drop the whole movie, nor be pinned onto one of those
+			// identities: skip this credit and keep any credit the movie
+			// already has under the same credited name.
+			if errors.Is(err, ErrActressCandidateAmbiguous) {
+				logging.Warnf("[database] Skipping credit %q on %s: %v", scraped.FullName(), movie.ContentID, err)
+				for _, ex := range existing {
+					if sameCreditedName(ex, *credit) {
+						seen[ex.ActressID] = true
+					}
+				}
+				continue
+			}
 			if err != nil {
 				return err
 			}

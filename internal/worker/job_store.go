@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/javinizer/javinizer-go/internal/database"
+	"github.com/javinizer/javinizer-go/internal/eventlog"
 	"github.com/javinizer/javinizer-go/internal/logging"
 	"github.com/javinizer/javinizer-go/internal/matcher"
 	"github.com/javinizer/javinizer-go/internal/models"
@@ -16,6 +17,11 @@ import (
 	"github.com/javinizer/javinizer-go/internal/worker/fscase"
 	"github.com/javinizer/javinizer-go/internal/worker/resultstore"
 	"github.com/spf13/afero"
+)
+
+var (
+	deleteJobDrainTimeout       = 5 * time.Second
+	deleteJobPendingDoneTimeout = 5 * time.Second
 )
 
 // BatchJobDeps, JobConfig, BatchJob, and setDepsFromConfig are defined in batch_job.go.
@@ -32,6 +38,7 @@ type JobStore struct {
 	movieRepo        database.MovieRepositoryInterface
 	actressRepo      database.ActressRepositoryInterface
 	historyRepo      database.HistoryRepositoryInterface
+	emitter          eventlog.EventEmitter
 	collisionRepo    database.CreditCollisionRepositoryInterface
 	persistence      JobPersistencer
 	envLocks         *keyedMutexRegistry // POSTER-WRITE-HARDENING D2: per-job envelope persist lock
@@ -118,6 +125,14 @@ func WithActressRepo(r database.ActressRepositoryInterface) JobStoreOption {
 func WithHistoryRepo(r database.HistoryRepositoryInterface) JobStoreOption {
 	return func(s *JobStore) {
 		s.historyRepo = r
+	}
+}
+
+// WithEventEmitter sets the eventlog emitter for jobs whose JobConfig carries
+// none, including jobs reconstructed from the database.
+func WithEventEmitter(e eventlog.EventEmitter) JobStoreOption {
+	return func(s *JobStore) {
+		s.emitter = e
 	}
 }
 
@@ -412,8 +427,7 @@ func (s *JobStore) acquireAdmission(id string, gate func(status models.JobStatus
 			return nil, nil, err
 		}
 	}
-	jobAdapter, _ := s.GetBatchJob(id)
-	return jobAdapter, release, nil
+	return job, release, nil
 }
 
 // AcquireEditAccess admits review-edit operations (PATCH/crop/poster-from-URL/
@@ -518,71 +532,9 @@ func (s *JobStore) recoverOrphanedJobs() {
 	}
 }
 
-// jobAdapters holds pre-built adapter components for a BatchJob.
-// Constructed once by buildAdapters and consumed by the public JobStore
-// methods (CreateJob, GetJobForEdit, GetJobForControl) to eliminate
-// duplicated closure wiring.
-type jobAdapters struct {
-	reader          JobReader
-	movieLookup     resultstore.MovieLookup
-	phaseController PhaseController
-	canceller       JobCanceller
-	editor          JobEditor
-}
-
-// buildAdapters constructs all adapter components for a BatchJob.
-// Each public method assembles its return value from a subset of these
-// components, avoiding the ~20 lines of duplicated closure wiring that
-// previously appeared in CreateJob, GetJobForEdit, and GetJobForControl.
-// Per the result-store extraction: job.results is a resultstore.Store, which
-// satisfies MovieLookup, so movieLookup is wired directly from job.results.
-func buildAdapters(job *BatchJob) *jobAdapters {
-	jr := &jobReaderImpl{
-		id:          job.ID.String(),
-		lifecycle:   job.lifecycle,
-		results:     job.results,
-		snapshotFn:  job.GetStatus,
-		subscribeFn: job.Subscribe,
-		resultsFn:   job.results.GetResults,
-	}
-	return &jobAdapters{
-		reader:      jr,
-		movieLookup: job.results,
-		phaseController: &phaseControllerImpl{
-			startScrape:      job.controller.StartScrape,
-			startApply:       job.controller.StartApply,
-			wait:             job.controller.Wait,
-			rescrape:         job.controller.Rescrape,
-			setWorkflow:      job.controller.SetWorkflow,
-			setBatchCfg:      job.controller.SetBatchCfg,
-			setJobStatus:     job.controller.SetJobStatus,
-			setOperationMode: job.controller.SetOperationModeOverride,
-			setPersistError:  job.controller.SetPersistError,
-		},
-		canceller: job.lifecycle,
-		editor: &jobEditorImpl{
-			store:        job.results,
-			lifecycle:    job.lifecycle,
-			posterEditor: job.posterEditor,
-			movieRepo:    job.deps.MovieRepo,
-			actressRepo:  job.deps.ActressRepo,
-		},
-	}
-}
-
 // CreateJob creates a new batch job and returns it as a BatchJobInterface.
-// Per DEEP-1: returns the unified lifecycle seam instead of ControlledJob,
-// giving API handlers a single interface for the full batch job lifecycle.
 func (s *JobStore) CreateJob(files []string, jobCfg ...*JobConfig) BatchJobInterface {
-	job := s.createJob(files, jobCfg...)
-	a := job.getAdapters()
-	return &batchJobAdapter{
-		JobReader:       a.reader,
-		MovieLookup:     a.movieLookup,
-		PhaseController: a.phaseController,
-		JobCanceller:    a.canceller,
-		JobEditor:       a.editor,
-	}
+	return s.createJob(files, jobCfg...)
 }
 
 // CreateJobBatch creates a new batch job and returns the concrete *BatchJob.
@@ -641,18 +593,19 @@ func (s *JobStore) createJob(files []string, jobCfg ...*JobConfig) *BatchJob {
 	if job.deps.CollisionRepo == nil {
 		job.deps.CollisionRepo = s.collisionRepo
 	}
+	if job.deps.Emitter == nil {
+		job.deps.Emitter = s.emitter
+	}
 
-	s.mu.Lock()
-	s.jobs[job.ID] = job
-	s.mu.Unlock()
-	// Clear any stale tombstone when an explicit-ID job is recreated
-	// (deleted-job-recreation window codex r36). Bind its own flight after
-	// replacing any sealed coordinator left by the deleted instance.
 	s.tombstones.Unmark(job.ID.String())
 	s.bindPersistFlight(job)
 	s.attachEditDeps(job)
 
-	if err := s.persistence.PersistJob(job); err != nil {
+	s.mu.Lock()
+	s.jobs[job.ID] = job
+	s.mu.Unlock()
+
+	if err := s.PersistJob(job); err != nil {
 		logging.Warnf("Failed to persist new job %s: %v", job.ID.String(), err)
 		if s.initialPersistErrFn != nil {
 			s.initialPersistErrFn(err)
@@ -677,28 +630,7 @@ func (s *JobStore) GetJob(id string) (*BatchJobStatus, bool) {
 	return job.GetStatus(), true
 }
 
-// GetJobForEdit retrieves an EditableJob for movie editing operations.
-// returns an editableJobAdapter composing jobReaderImpl +
-// ResultTracker + jobEditorImpl. This decouples the edit path from *BatchJob.
-func (s *JobStore) GetJobForEdit(id string) (EditableJob, bool) {
-	s.mu.RLock()
-	job, ok := s.jobs[models.JobID(id)]
-	s.mu.RUnlock()
-	if !ok {
-		return nil, false
-	}
-	a := job.getAdapters()
-	return &editableJobAdapter{
-		JobReader:   a.reader,
-		MovieLookup: a.movieLookup,
-		JobEditor:   a.editor,
-	}, true
-}
-
 // GetJobForControl retrieves a ControlledJob for phase execution operations.
-// returns a controlledJobAdapter composing jobReaderImpl +
-// ResultTracker + *BatchJob (for PhaseController) + JobLifecycle.
-// For the unified seam, prefer GetBatchJob which returns BatchJobInterface.
 func (s *JobStore) GetJobForControl(id string) (ControlledJob, bool) {
 	s.mu.RLock()
 	job, ok := s.jobs[models.JobID(id)]
@@ -706,19 +638,10 @@ func (s *JobStore) GetJobForControl(id string) (ControlledJob, bool) {
 	if !ok {
 		return nil, false
 	}
-	a := job.getAdapters()
-	return &controlledJobAdapter{
-		JobReader:       a.reader,
-		MovieLookup:     a.movieLookup,
-		PhaseController: a.phaseController,
-		JobCanceller:    a.canceller,
-	}, true
+	return job, true
 }
 
 // GetBatchJob retrieves a BatchJobInterface for full lifecycle operations.
-// Per DEEP-1: returns the unified seam for batch handlers that need both
-// edit and control access, eliminating the need to juggle GetJobForEdit
-// and GetJobForControl separately.
 func (s *JobStore) GetBatchJob(id string) (BatchJobInterface, bool) {
 	s.mu.RLock()
 	job, ok := s.jobs[models.JobID(id)]
@@ -726,15 +649,7 @@ func (s *JobStore) GetBatchJob(id string) (BatchJobInterface, bool) {
 	if !ok {
 		return nil, false
 	}
-	a := job.getAdapters()
-	return &batchJobAdapter{
-		results:         job.Results(),
-		JobReader:       a.reader,
-		MovieLookup:     a.movieLookup,
-		PhaseController: a.phaseController,
-		JobCanceller:    a.canceller,
-		JobEditor:       a.editor,
-	}, true
+	return job, true
 }
 
 // deleteJobFromDB deletes a job from the database via the job repository.
@@ -805,7 +720,7 @@ func (s *JobStore) DeleteJob(id string) error {
 	// transitions still fast-fail through the re-check below.
 	job.admission.EnterExclusiveWait()
 	var release func()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(deleteJobDrainTimeout)
 	for {
 		if rel, ok := job.admission.PollExclusiveWait(); ok {
 			release = rel
@@ -888,7 +803,7 @@ func (s *JobStore) DeleteJob(id string) error {
 	if lcSnap.Status == models.JobStatusPending {
 		select {
 		case <-job.lifecycle.done:
-		case <-time.After(5 * time.Second):
+		case <-time.After(deleteJobPendingDoneTimeout):
 			logging.Warnf("DeleteJob: timed out waiting for job %s to finish, proceeding with cleanup", id)
 		}
 	}

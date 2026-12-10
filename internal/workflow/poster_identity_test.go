@@ -37,7 +37,7 @@ func TestApplyPosterRecropMergeCannotEraseIntent(t *testing.T) {
 			movie := &models.Movie{ID: "CROP-1", Poster: models.PosterState{PosterURL: "https://review.test/a.jpg", PosterCropBounds: bounds, PosterCropSourceFull: true}}
 			merged := &models.Movie{ID: movie.ID, Poster: models.PosterState{PosterURL: server.URL + "/merged.jpg", ShouldCropPoster: true}}
 			d := downloader.NewDownloader(server.Client(), fs, &downloader.Config{DownloadPoster: true, MediaFormatConfig: organizer.MediaFormatConfig{PosterFormat: "<ID>-poster.jpg"}}, nil)
-			impl := &applyOrchImpl{fs: fs, downloader: d, nfo: &stubNFOFileMerger{result: nfo.MergeWithExistingResult{Movie: merged, Merged: true}}, revertLog: noOpRevertLog{}}
+			impl := &applyOrchImpl{fs: fs, downloader: d, nfoGen: &stubNFOGen{mergeResult: nfo.MergeWithExistingResult{Movie: merged, Merged: true}}, revertLog: noOpRevertLog{}}
 			result, err := impl.Execute(context.Background(), ApplyCmd{Movie: movie, Match: models.FileMatchInfo{Path: filepath.Join(root, "movie.mp4"), MovieID: movie.ID}, DestPath: root, Organize: OrganizeOptions{Skip: true}, Download: true})
 			if fingerprint == assetidentity.FromBytes(source.Bytes()).Fingerprint {
 				require.NoError(t, err)
@@ -75,7 +75,7 @@ func TestApplyPosterRecropPreservesCover(t *testing.T) {
 				movie.Poster.PosterCropSourceFull = true
 			}
 			d := downloader.NewDownloader(server.Client(), fs, &downloader.Config{DownloadCover: true, DownloadPoster: true, MediaFormatConfig: organizer.MediaFormatConfig{FanartFormat: "<ID>-fanart.jpg", PosterFormat: "<ID>-poster.jpg"}}, nil)
-			impl := &applyOrchImpl{fs: fs, downloader: d, nfo: &applyStubNFO{}, revertLog: noOpRevertLog{}}
+			impl := &applyOrchImpl{fs: fs, downloader: d, nfoGen: &stubNFOGen{}, revertLog: noOpRevertLog{}}
 			result, err := impl.Execute(context.Background(), ApplyCmd{Movie: movie, Match: models.FileMatchInfo{Path: filepath.Join(root, "movie.mp4"), MovieID: movie.ID}, DestPath: root, Organize: OrganizeOptions{Skip: true}, Download: true})
 			if refusal {
 				require.ErrorIs(t, err, downloader.ErrPosterRecropRequired)
@@ -89,7 +89,11 @@ func TestApplyPosterRecropPreservesCover(t *testing.T) {
 				require.False(t, errors.Is(err, downloader.ErrPosterRecropRequired))
 			}
 			cover := filepath.Join(root, "CROP-1-fanart.jpg")
-			require.Equal(t, []string{cover}, result.DownloadPaths)
+			expectedPaths := []string{cover}
+			if !refusal {
+				expectedPaths = append(expectedPaths, filepath.Join(root, "CROP-1-poster.jpg"))
+			}
+			require.Equal(t, expectedPaths, result.DownloadPaths)
 			got, err := afero.ReadFile(fs, cover)
 			require.NoError(t, err)
 			require.Equal(t, source.Bytes(), got)

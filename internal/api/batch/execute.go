@@ -40,8 +40,9 @@ func prepareAndLaunchApply(
 		return
 	}
 
-	// Per DEEP-6: set WF on the job's deps before calling StartApply.
-	job.SetWorkflow(wf)
+	applyOpts.Workflow = wf
+	batchCfg := snap.WorkerBatchConfig()
+	applyOpts.BatchCfg = &batchCfg
 
 	// Track before launching so teardown can join the apply phase (including
 	// its deferred persistence). StartApply itself runs only the admission and
@@ -53,6 +54,14 @@ func prepareAndLaunchApply(
 			c.AbortWithStatusJSON(http.StatusConflict, contracts.ErrorResponse{
 				Error: err.Error(),
 				Code:  "APPLY_GENERATION_MISMATCH",
+			})
+			return
+		}
+		if errors.Is(err, worker.ErrApplyProfileMismatch) {
+			done()
+			c.AbortWithStatusJSON(http.StatusConflict, contracts.ErrorResponse{
+				Error: err.Error(),
+				Code:  "APPLY_PROFILE_MISMATCH",
 			})
 			return
 		}
@@ -102,27 +111,27 @@ func prepareAndLaunchApply(
 func organizeJob(rt *core.APIRuntime) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var req contracts.OrganizeRequest
-		if err := c.ShouldBindJSON(&req); err != nil {
+		if err := bindSingleJSON(c, &req); err != nil {
 			c.JSON(http.StatusBadRequest, contracts.ErrorResponse{Error: err.Error()})
 			return
 		}
 
-		// One snapshot so prepareBatchRequest (batch defaults), the apply-config
-		// builder (apiCfg), and prepareAndLaunchApply (workflow) all see the same
-		// reload epoch (issue #44).
-		snap := rt.Snapshot()
-
-		job, err := prepareBatchRequest(snap, c, withRequireCompleted("Job must be completed before organizing"))
+		job, err := prepareBatchRequest(rt.Snapshot(), c, withRequireCompleted("Job must be completed before organizing"))
 		if err != nil {
 			return
 		}
 
-		factory := snap.BatchJobFactory()
-		if factory == nil {
+		snap, capturedProfileID, snapErr := snapshotForJobWithProfileID(c.Request.Context(), rt, job)
+		if snapErr != nil {
+			core.RespondInternalError(c, snapErr)
+			return
+		}
+
+		if snap.BatchJobFactory() == nil {
 			c.JSON(http.StatusServiceUnavailable, contracts.ErrorResponse{Error: factoryUnavailableMessage})
 			return
 		}
-		applyOpts, resolveErr := resolveOrganizeApplyConfig(snap, factory, job, req)
+		applyOpts, resolveErr := resolveOrganizeApplyConfig(snap, job, req)
 		if resolveErr != nil {
 			if errors.Is(resolveErr, ErrApplyEndpointConflict) {
 				c.JSON(http.StatusConflict, contracts.ErrorResponse{Error: resolveErr.Error()})
@@ -135,6 +144,7 @@ func organizeJob(rt *core.APIRuntime) gin.HandlerFunc {
 			}
 			return
 		}
+		applyOpts.ExpectedProfileID = &capturedProfileID
 
 		review, reviewErr := reviewVideoCollisions(c.Request.Context(), snap, job, applyOpts)
 		if reviewErr != nil {
@@ -211,15 +221,16 @@ func updateBatchJob(rt *core.APIRuntime) gin.HandlerFunc {
 			}
 		}
 
-		// One snapshot so the apply-config builder (apiCfg) and prepareAndLaunchApply
-		// (workflow) see the same reload epoch (issue #44).
-		snap := rt.Snapshot()
-		factory := snap.BatchJobFactory()
-		if factory == nil {
+		snap, capturedProfileID, snapErr := snapshotForJobWithProfileID(c.Request.Context(), rt, job)
+		if snapErr != nil {
+			core.RespondInternalError(c, snapErr)
+			return
+		}
+		if snap.BatchJobFactory() == nil {
 			c.JSON(http.StatusServiceUnavailable, contracts.ErrorResponse{Error: factoryUnavailableMessage})
 			return
 		}
-		applyOpts, err := resolveUpdateApplyConfig(snap, factory, job, req)
+		applyOpts, err := resolveUpdateApplyConfig(snap, job, req)
 		if err != nil {
 			statusCode := http.StatusBadRequest
 			if errors.Is(err, ErrApplyEndpointConflict) {
@@ -228,6 +239,7 @@ func updateBatchJob(rt *core.APIRuntime) gin.HandlerFunc {
 			c.JSON(statusCode, contracts.ErrorResponse{Error: err.Error()})
 			return
 		}
+		applyOpts.ExpectedProfileID = &capturedProfileID
 
 		prepareAndLaunchApply(c, rt, snap, job, applyOpts, "Update started")
 	}
@@ -257,9 +269,11 @@ func previewOrganize(rt *core.APIRuntime) gin.HandlerFunc {
 			return
 		}
 
-		// One snapshot so the APIConfig (security/batch defaults) and the preview
-		// workflow see the same reload epoch (issue #44).
-		snap := rt.Snapshot()
+		snap, snapErr := snapshotForJobID(c.Request.Context(), rt, jobID)
+		if snapErr != nil {
+			core.RespondInternalError(c, snapErr)
+			return
+		}
 		apiCfg := snap.APIConfig()
 		batchCfg := apiCfg.BatchConfig()
 		secCfg := apiCfg.SecurityConfig()

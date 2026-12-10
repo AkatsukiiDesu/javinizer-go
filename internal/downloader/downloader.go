@@ -3,7 +3,6 @@ package downloader
 import (
 	"context"
 	"fmt"
-	"os"
 	"sync"
 	"time"
 
@@ -29,7 +28,7 @@ var restoreOpenReplacementSource = openRestoreSourceNoFollow
 // forwards restoreSourceNoFollow to os.OpenFile, while MemMapFs ignores the
 // unknown flag bit and relies on the caller's Lstat gate.
 func openRestoreSourceNoFollow(fsys afero.Fs, backup string) (afero.File, error) {
-	return fsys.OpenFile(backup, os.O_RDONLY|restoreSourceNoFollow, 0)
+	return fsutil.OpenRestoreSourceNoFollow(fsys, backup, refuseRestoreSource)
 }
 
 // Downloader handles media file downloads
@@ -216,7 +215,7 @@ func (d *Downloader) generateActressFilename(movie *models.Movie, actressName st
 		return fmt.Sprintf("%s.jpg", name)
 	}
 
-	return filename
+	return template.SanitizeFilename(filename)
 }
 
 // Download is the single-method seam that downloads all enabled media types.

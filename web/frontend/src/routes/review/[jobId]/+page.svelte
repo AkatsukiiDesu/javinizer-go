@@ -300,6 +300,16 @@
 						hasEdits={s.editedMovieCount > 0}
 						editCount={s.editedMovieCount}
 						savingEdits={s.isSavingEdits}
+						profiles={s.profiles}
+						currentProfileId={s.job?.profile_id ?? ''}
+						currentProfileName={s.job?.profile_name}
+						profileMissing={s.job?.profile_missing ?? false}
+						profileDisabled={s.profileSwapDisabled}
+						swappingProfile={s.swappingProfile}
+						suggestedDestination={s.suggestedProfileDestination}
+						onSwapProfile={(id) => { void s.swapProfile(id); }}
+						onUseSuggestedDestination={s.useSuggestedProfileDestination}
+						onDismissSuggestedDestination={s.dismissSuggestedProfileDestination}
 					/>
 
 
@@ -321,7 +331,7 @@
 									})()}
 									displayCoverUrl={effMovie?.cover_url}
 									displayImageType={s.viewMode === 'grid-cover' ? 'cover' : 'poster'}
-									previewImageURL={s.reviewPageController.previewImageURL}
+									previewImageURL={s.previewImageURL}
 									onclick={(e) => {
 										if (s.selectionMode) {
 											s.toggleMovieSelection(group.movieId, e.shiftKey);
@@ -342,14 +352,14 @@
 								bind:currentMovieIndex={s.currentMovieIndex}
 								movieResultsLength={s.movieResults.length}
 								currentMovieId={s.currentMovie.id}
-								hasChanges={s.reviewPageController.hasChanges(s.currentResult.file_path)}
+								hasChanges={s.hasChanges(s.currentResult.file_path)}
 								sourceResults={s.currentMovieGroup?.results || [s.currentResult]}
 								primaryFilePath={s.currentResult.file_path}
 								bind:showFullSourcePath={s.showFullSourcePath}
 								showOutputPreview={s.canPreviewOutput}
 								outputPreviewDisabled={s.previewNeedsDestination && !s.destinationPath.trim()}
 								onOpenOutputPreview={() => (s.showOutputPreviewModal = true)}
-								onExclude={s.reviewPageController.excludeCurrentMovie}
+								onExclude={s.excludeCurrentMovie}
 							/>
 							</div>
 							<div class="lg:col-start-1 lg:row-start-1 lg:row-span-2">
@@ -364,14 +374,14 @@
 								onOpenImageManager={() => (s.showImageManagerModal = true)}
 							onOpenTrailerModal={() => (s.showTrailerModal = true)}
 							onOpenPosterViewer={(url) => {
-								s.imageViewerImages = [s.reviewPageController.previewImageURL(url)];
+								s.imageViewerImages = [s.previewImageURL(url)];
 								s.imageViewerIndex = 0;
 								s.imageViewerTitle = m.review_poster();
 								s.showImageViewer = true;
 							}}
-							onOpenCoverViewer={s.reviewPageController.openCoverViewer}
-							onOpenScreenshotViewer={s.reviewPageController.openScreenshotViewer}
-							previewImageURL={s.reviewPageController.previewImageURL}
+							onOpenCoverViewer={s.openCoverViewer}
+							onOpenScreenshotViewer={s.openScreenshotViewer}
+							previewImageURL={s.previewImageURL}
 						/>
 						</div>
 
@@ -382,6 +392,7 @@
 								bind:showFieldScraperSources={s.showFieldScraperSources}
 								isRescraping={s.rescrapingStates.get(s.currentResult?.result_id || '') || false}
 							jobId={$page.params.jobId}
+							profileId={s.job?.profile_id ?? ''}
 								onOpenRescrape={() => s.currentResult && s.openRescrapeModal(s.currentResult.movie_id)}
 							onOpenSourceViewer={openSourceViewer}
 								onResetCurrentMovie={s.resetCurrentMovie}
@@ -428,7 +439,7 @@
 									effectiveOperationMode={s.getEffectiveOperationMode()}
 									bind:skipNfo={s.skipNfo}
 									bind:skipDownload={s.skipDownload}
-									onOpenDestinationBrowser={s.reviewPageController.openDestinationBrowser}
+									onOpenDestinationBrowser={s.openDestinationBrowser}
 								/>
 							{/if}
 
@@ -535,7 +546,7 @@
 	images={s.imageViewerImages}
 	initialIndex={s.imageViewerIndex}
 	title={s.imageViewerTitle}
-	onClose={s.reviewPageController.closeImageViewer}
+	onClose={s.closeImageViewer}
 />
 
 <PosterCropModal
@@ -577,8 +588,8 @@
 	bind:show={s.showDestinationBrowser}
 	destinationPath={s.destinationPath}
 	bind:tempDestinationPath={s.tempDestinationPath}
-	onCancel={s.reviewPageController.cancelDestination}
-	onConfirm={s.reviewPageController.confirmDestination}
+	onCancel={s.cancelDestination}
+	onConfirm={s.confirmDestination}
 />
 
 <BulkRescrapeProgress

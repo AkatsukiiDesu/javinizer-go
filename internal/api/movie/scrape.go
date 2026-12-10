@@ -5,26 +5,17 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/javinizer/javinizer-go/internal/api/core"
+	"github.com/javinizer/javinizer-go/internal/database"
 	"github.com/javinizer/javinizer-go/internal/models"
 	"github.com/javinizer/javinizer-go/internal/scrape"
 
 	contracts "github.com/javinizer/javinizer-go/internal/api/contracts"
 )
-
-var movieEmbeddedURLRe = regexp.MustCompile(`(?i)https?://[^\s/]+@`)
-var movieQueryURLRe = regexp.MustCompile(`(?i)(https?://[^\s?#]+)[?#][^\s]+`)
-
-func redactEmbeddedURLs(s string) string {
-	s = movieEmbeddedURLRe.ReplaceAllString(s, "https://redacted:redacted@")
-	s = movieQueryURLRe.ReplaceAllString(s, "$1")
-	return s
-}
 
 func redactURLCredentials(input string) string {
 	u, err := url.Parse(input)
@@ -43,6 +34,13 @@ func redactURLCredentials(input string) string {
 	u.RawQuery = ""
 	u.Fragment = ""
 	return u.String()
+}
+
+func failedScrapeStatus(result *scrape.ScrapeResult) int {
+	if result.FailureKind == models.ScraperErrorKindUnavailable {
+		return http.StatusGatewayTimeout
+	}
+	return http.StatusNotFound
 }
 
 // scrapeMovie godoc
@@ -66,8 +64,8 @@ func scrapeMovie(deps MovieDeps) gin.HandlerFunc {
 			return
 		}
 
-		// Admit before workflow/dependency access. The configured deadline also
-		// covers artifact loading; an earlier caller deadline is never extended.
+		// Admit before workflow/dependency access. The scraper query budget
+		// bounds the scrape; artifact loading runs under the request context.
 		scrapeCtx, releaseEvidence, admissionErr := deps.beginEvidence(c.Request.Context(), req.ShowOfflineEvidence)
 		if admissionErr != nil {
 			c.JSON(http.StatusServiceUnavailable, contracts.ErrorResponse{Error: admissionErr.Error()})
@@ -108,13 +106,6 @@ func scrapeMovie(deps MovieDeps) gin.HandlerFunc {
 			c.JSON(http.StatusInternalServerError, contracts.ErrorResponse{Error: "workflow not available"})
 			return
 		}
-		if !req.ShowOfflineEvidence && deps.RequestTimeoutFn != nil {
-			if rt := deps.RequestTimeoutFn(); rt > 0 {
-				var cancel context.CancelFunc
-				scrapeCtx, cancel = context.WithTimeout(scrapeCtx, rt)
-				defer cancel()
-			}
-		}
 		result, meta, err := wf.Scrape(scrapeCtx, cmd)
 		if scrapeCtx.Err() != nil {
 			if deps.HistoryRepo != nil && !errors.Is(scrapeCtx.Err(), context.Canceled) {
@@ -142,7 +133,7 @@ func scrapeMovie(deps MovieDeps) gin.HandlerFunc {
 					Operation:    models.HistoryOpScrape,
 					OriginalPath: safeInput,
 					Status:       models.HistoryStatusFailed,
-					ErrorMessage: redactEmbeddedURLs(err.Error()),
+					ErrorMessage: scrape.RedactEmbeddedURLs(err.Error()),
 				})
 			}
 			c.JSON(http.StatusInternalServerError, contracts.ErrorResponse{Error: err.Error()})
@@ -152,7 +143,7 @@ func scrapeMovie(deps MovieDeps) gin.HandlerFunc {
 		if result.Status == scrape.StatusFailed {
 			errMsg := "Movie not found"
 			if result.Message != "" {
-				errMsg = redactEmbeddedURLs(result.Message)
+				errMsg = scrape.RedactEmbeddedURLs(result.Message)
 			}
 			if deps.HistoryRepo != nil {
 				auditCtx, auditCancel := context.WithTimeout(evidenceAuditContext(scrapeCtx, req.ShowOfflineEvidence), 5*time.Second)
@@ -173,7 +164,7 @@ func scrapeMovie(deps MovieDeps) gin.HandlerFunc {
 					ErrorMessage: errMsg,
 				})
 			}
-			c.JSON(http.StatusNotFound, contracts.ErrorResponse{Error: errMsg})
+			c.JSON(failedScrapeStatus(result), contracts.ErrorResponse{Error: errMsg})
 			return
 		}
 
@@ -191,8 +182,8 @@ func scrapeMovie(deps MovieDeps) gin.HandlerFunc {
 		// Generate temp poster for the scraped movie.
 		// Poster generation was moved out of the scrape orchestrator;
 		// API endpoints that call wf.Scrape() directly must do it explicitly.
-		if deps.PosterGen != nil && result.Movie != nil {
-			_ = deps.PosterGen.GeneratePoster(evidencePosterContext(c.Request.Context(), scrapeCtx, req.ShowOfflineEvidence), models.SentinelJobID().String(), result.Movie)
+		if pg := deps.getPosterGen(); pg != nil && result.Movie != nil {
+			_ = pg.GeneratePoster(evidencePosterContext(c.Request.Context(), scrapeCtx, req.ShowOfflineEvidence), models.SentinelJobID().String(), result.Movie)
 		}
 
 		if req.ShowOfflineEvidence && scrapeCtx.Err() != nil {
@@ -241,7 +232,11 @@ func getMovie(deps MovieDeps) gin.HandlerFunc {
 
 		movie, err := deps.FindByID(c.Request.Context(), id)
 		if err != nil {
-			c.JSON(http.StatusNotFound, contracts.ErrorResponse{Error: "Movie not found"})
+			if database.IsNotFound(err) {
+				c.JSON(http.StatusNotFound, contracts.ErrorResponse{Error: "Movie not found"})
+				return
+			}
+			core.RespondInternalError(c, err)
 			return
 		}
 

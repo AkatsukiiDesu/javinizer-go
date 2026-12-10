@@ -37,8 +37,8 @@ func init() {
 type ScrapersConfig struct {
 	UserAgent             string                                         `yaml:"user_agent" json:"user_agent"`
 	Referer               string                                         `yaml:"referer" json:"referer"`                                 // Referer header for CDN compatibility (default: https://www.dmm.co.jp/)
-	TimeoutSeconds        int                                            `yaml:"timeout_seconds" json:"timeout_seconds"`                 // HTTP client timeout in seconds (default: 30)
-	RequestTimeoutSeconds int                                            `yaml:"request_timeout_seconds" json:"request_timeout_seconds"` // Overall request timeout in seconds (default: 180)
+	TimeoutSeconds        int                                            `yaml:"timeout_seconds" json:"timeout_seconds"`                 // HTTP client timeout in seconds for scrapers without their own timeout (default: 30)
+	RequestTimeoutSeconds int                                            `yaml:"request_timeout_seconds" json:"request_timeout_seconds"` // Scraper query budget per movie in seconds (default: 180)
 	Priority              []string                                       `yaml:"priority" json:"priority"`                               // Global scraper priority order
 	FlareSolverr          models.FlareSolverrConfig                      `yaml:"flaresolverr" json:"flaresolverr"`                       // Global FlareSolverr config for Cloudflare bypass
 	ScrapeActress         bool                                           `yaml:"scrape_actress" json:"scrape_actress"`                   // Global scrape_actress default (opt-out, default: true)
@@ -77,21 +77,13 @@ func (c *ScrapersConfig) normalize() {
 	if c.Overrides == nil {
 		c.Overrides = make(map[string]*models.ScraperSettings)
 	}
-	if c.validateFns == nil {
-		c.validateFns = make(map[string]func(*models.ScraperSettings) error)
-	}
-
-	// Always rebuild validator dispatch from current registry.
-	for name := range c.validateFns {
-		delete(c.validateFns, name)
-	}
-
+	nextFns := make(map[string]func(*models.ScraperSettings) error, len(c.Overrides))
 	for name := range c.Overrides {
 		if validateFn := c.resolver.GetValidateFn(name); validateFn != nil {
-			c.validateFns[name] = validateFn
+			nextFns[name] = validateFn
 		}
 	}
-
+	c.validateFns = nextFns
 }
 
 // ResolvedSettings returns the effective settings for a scraper by deep-cloning

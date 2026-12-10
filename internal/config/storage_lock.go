@@ -7,25 +7,29 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 const (
 	configLockWaitInterval = 50 * time.Millisecond
-	configLockTimeout      = 10 * time.Second
 	configLockStaleAge     = 2 * time.Minute
 
-	lockRetryAttempts = 3
-	lockRetryBackoff  = 100 * time.Millisecond
+	lockRetryAttempts     = 3
+	lockRetryBackoff      = 100 * time.Millisecond
+	lockOpenRetryAttempts = 15
 )
 
 var (
-	osOpenFileFunc = os.OpenFile
-	osRemoveFunc   = os.Remove
-	osReadFileFunc = os.ReadFile
+	configLockTimeout = 10 * time.Second
+	osOpenFileFunc    = os.OpenFile
+	osRemoveFunc      = os.Remove
+	osRenameFunc      = os.Rename
+	osReadFileFunc    = os.ReadFile
 
 	lockRetryEnabled = runtime.GOOS == "windows" //nolint:goconst // OS literal repeated for readability
+	lockReleaseSeq   atomic.Uint64
 )
 
 func makeConfigLockToken() string {
@@ -70,6 +74,17 @@ func readFileWithRetry(path string) ([]byte, error) {
 	return nil, lastErr
 }
 
+func removeLockFile(lockPath string) error {
+	target := lockPath
+	if lockRetryEnabled {
+		staged := fmt.Sprintf("%s.releasing.%d", lockPath, lockReleaseSeq.Add(1))
+		if err := osRenameFunc(lockPath, staged); err == nil {
+			target = staged
+		}
+	}
+	return removeWithRetry(target)
+}
+
 func releaseConfigFileLock(lockPath string, token string) {
 	currentToken, err := readFileWithRetry(lockPath)
 	if err != nil {
@@ -78,7 +93,7 @@ func releaseConfigFileLock(lockPath string, token string) {
 	if string(currentToken) != token {
 		return
 	}
-	_ = removeWithRetry(lockPath)
+	_ = removeLockFile(lockPath)
 }
 
 func parseConfigLockMetadata(content string) (pid int, createdUnixNano int64, ok bool) {
@@ -161,6 +176,11 @@ func shouldReapConfigLock(content []byte, modTime time.Time, now time.Time) bool
 	return !isProcessAlive(pid)
 }
 
+func lockPathMayExist(lockPath string) bool {
+	_, statErr := os.Stat(lockPath)
+	return statErr == nil || !os.IsNotExist(statErr)
+}
+
 func acquireConfigFileLock(path string) (func(), error) {
 	lockPath := path + ".lock"
 	deadline := time.Now().Add(configLockTimeout)
@@ -172,7 +192,7 @@ func acquireConfigFileLock(path string) (func(), error) {
 		lockFile, err := osOpenFileFunc(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err == nil {
 			if err := writeSyncClose(lockFile, []byte(token), "config lock"); err != nil {
-				_ = os.Remove(lockPath)
+				_ = removeLockFile(lockPath)
 				return nil, err
 			}
 
@@ -185,12 +205,9 @@ func acquireConfigFileLock(path string) (func(), error) {
 		}
 
 		if !os.IsExist(err) {
-			// Windows can briefly report access denied while a previously observed
-			// lock is delete-pending. Retry only that proven contention transition,
-			// and bound retries so a genuine permission failure is still returned.
-			if lockRetryEnabled && observedContention && os.IsPermission(err) {
+			if lockRetryEnabled && os.IsPermission(err) && (observedContention || lockPathMayExist(lockPath)) {
 				transientOpenFailures++
-				if transientOpenFailures < lockRetryAttempts {
+				if transientOpenFailures < lockOpenRetryAttempts && time.Now().Before(deadline) {
 					time.Sleep(configLockWaitInterval)
 					continue
 				}
@@ -208,7 +225,7 @@ func acquireConfigFileLock(path string) (func(), error) {
 				continue
 			}
 			if statErr == nil && shouldReapConfigLock(lockContent, lockInfo.ModTime(), now) {
-				if removeErr := os.Remove(lockPath); removeErr == nil || os.IsNotExist(removeErr) {
+				if removeErr := removeLockFile(lockPath); removeErr == nil || os.IsNotExist(removeErr) {
 					continue
 				}
 			}

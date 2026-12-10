@@ -3,7 +3,6 @@ package tokyohot
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -13,7 +12,6 @@ import (
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/go-resty/resty/v2"
-	"github.com/javinizer/javinizer-go/internal/challengedetect"
 	"github.com/javinizer/javinizer-go/internal/httpclient"
 	"github.com/javinizer/javinizer-go/internal/logging"
 	"github.com/javinizer/javinizer-go/internal/models"
@@ -24,54 +22,46 @@ import (
 const defaultBaseURL = "https://www.tokyo-hot.com"
 
 var (
-	runtimeRegex      = regexp.MustCompile(`(\d{1,3})`)
-	timeRuntimeRegex  = regexp.MustCompile(`(\d{1,2}):(\d{2}):(\d{2})`)
-	dateRegex         = regexp.MustCompile(`(\d{4}/\d{2}/\d{2}|\d{4}-\d{2}-\d{2})`)
-	tokyoHotURLIDRe   = regexp.MustCompile(`(?i)^https?://(?:www\.)?tokyo-hot\.com/product/([A-Za-z]{1,4})[-_]?(\d{2,5})(?:[A-Za-z])?(?:/?\?.*)?$`)
-	tokyoHotShortIDRe = regexp.MustCompile(`(?i)^([A-Za-z]{1,2})[-_]?(\d{2,5})$`)
+	productDetailHrefRe = regexp.MustCompile(`^(?:https?://[^/]+)?/product/([^/?#]+)/?(?:[?#].*)?$`)
+	productNumberRe     = regexp.MustCompile(`(?i)(?:作品番号|Product ID)\s*[:：]\s*([A-Za-z0-9_-]+)`)
+	runtimeRegex        = regexp.MustCompile(`(\d{1,3})`)
+	timeRuntimeRegex    = regexp.MustCompile(`(\d{1,2}):(\d{2}):(\d{2})`)
+	dateRegex           = regexp.MustCompile(`(\d{4}/\d{2}/\d{2}|\d{4}-\d{2}-\d{2})`)
+	tokyoHotURLIDRe     = regexp.MustCompile(`(?i)^https?://(?:www\.)?tokyo-hot\.com/product/([A-Za-z]{1,4})[-_]?(\d{2,5})(?:[A-Za-z])?(?:/?\?.*)?$`)
+	tokyoHotShortIDRe   = regexp.MustCompile(`(?i)^([A-Za-z]{1,2})[-_]?(\d{2,5})$`)
+	idHyphenRegex       = regexp.MustCompile(`(?i)\b([A-Za-z0-9]*[A-Za-z][A-Za-z0-9]*-\d+[A-Za-z]*)\b`)
+	idCompactRegex      = regexp.MustCompile(`(?i)\b([A-Za-z]+\d+[A-Za-z]*)\b`)
 )
+
+// productIDLabels name the product ID field of a detail page.
+var productIDLabels = []string{"Product ID", "品番", "商品番号"}
 
 // scraper implements the TokyoHot scraper.
 type scraper struct {
-	client        *resty.Client
-	enabled       bool
-	baseURL       string
-	language      string
-	proxyOverride *models.ProxyConfig
-	downloadProxy *models.ProxyConfig
-	rateLimiter   *ratelimit.Limiter
-	settings      models.ScraperSettings // stores the full settings for Config() method
+	client      *resty.Client
+	enabled     bool
+	baseURL     string
+	language    string
+	rateLimiter *ratelimit.Limiter
+	settings    models.ScraperSettings
 }
 
-// New creates a new TokyoHot scraper.
-// newScraper creates a new TokyoHot scraper.
 func newScraper(settings *models.ScraperSettings, globalProxy *models.ProxyConfig, globalFlareSolverr models.FlareSolverrConfig) *scraper {
 	result := httpclient.InitScraperClient(settings, globalProxy, globalFlareSolverr,
-		httpclient.WithScraperHeaders(httpclient.CombineHeaders(
+		httpclient.WithHeaders(httpclient.CombineHeaders(
 			httpclient.StandardHTMLHeaders(),
 			httpclient.UserAgentHeader(settings.UserAgent),
 			map[string]string{"Accept-Language": "ja,en-US;q=0.8,en;q=0.6,zh;q=0.5"},
 		)),
 	)
-	client := result.Client
-
-	base := strings.TrimSpace(settings.BaseURL)
-	if base == "" {
-		base = defaultBaseURL
-	}
-	base = strings.TrimRight(base, "/")
-
-	lang := scraperutil.NormalizeLanguage(settings.Language)
 
 	s := &scraper{
-		client:        client,
-		enabled:       settings.Enabled,
-		baseURL:       base,
-		language:      lang,
-		proxyOverride: settings.Proxy,
-		downloadProxy: settings.DownloadProxy,
-		rateLimiter:   ratelimit.NewLimiter(time.Duration(settings.RateLimit) * time.Millisecond),
-		settings:      *settings,
+		client:      result.Client,
+		enabled:     settings.Enabled,
+		baseURL:     scraperutil.ResolveBaseURL(settings.BaseURL, defaultBaseURL),
+		language:    scraperutil.NormalizeLanguage(settings.Language),
+		rateLimiter: ratelimit.NewLimiter(time.Duration(settings.RateLimit) * time.Millisecond),
+		settings:    *settings,
 	}
 
 	if result.ProxyEnabled && strings.TrimSpace(result.ProxyProfile.URL) != "" {
@@ -122,26 +112,12 @@ func (s *scraper) ResolveSearchQuery(input string) (string, bool) {
 	return "", false
 }
 
-// ResolveDownloadProxyForHost declares TokyoHot-owned media hosts for downloader proxy routing.
 func (s *scraper) ResolveDownloadProxyForHost(host string) (*models.ProxyConfig, *models.ProxyConfig, bool) {
-	host = strings.ToLower(strings.TrimSpace(host))
-	if host == "" {
-		return nil, nil, false
-	}
-	if host == "tokyo-hot.com" || strings.HasSuffix(host, ".tokyo-hot.com") {
-		return s.settings.DownloadProxy, s.settings.Proxy, true
-	}
-	return nil, nil, false
+	return scraperutil.ResolveDownloadProxyForHost(host, &s.settings, "tokyo-hot.com")
 }
 
-// GetURL finds the TokyoHot detail URL for an ID.
 func (s *scraper) CanHandleURL(rawURL string) bool {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	return host == "tokyo-hot.com" || strings.HasSuffix(host, ".tokyo-hot.com")
+	return scraperutil.URLMatchesHost(rawURL, "tokyo-hot.com")
 }
 
 func (s *scraper) ExtractIDFromURL(urlStr string) (string, error) {
@@ -183,17 +159,8 @@ func (s *scraper) ScrapeURL(ctx context.Context, rawURL string) (*models.Scraper
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch TokyoHot detail page: %w", err)
 	}
-	if status == 404 {
-		return nil, models.NewScraperNotFoundError("TokyoHot", "page not found")
-	}
-	if status == 429 {
-		return nil, models.NewScraperStatusError("TokyoHot", http.StatusTooManyRequests, "rate limited")
-	}
-	if status == 403 || status == 451 {
-		return nil, models.NewScraperStatusError("TokyoHot", status, "access blocked")
-	}
-	if status != 200 {
-		return nil, models.NewScraperStatusError("TokyoHot", status, fmt.Sprintf("TokyoHot returned status code %d", status))
+	if err := scraperutil.CheckHTTPStatus("TokyoHot", status); err != nil {
+		return nil, err
 	}
 
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(html))
@@ -231,43 +198,29 @@ func (s *scraper) getURLCtx(ctx context.Context, id string) (string, error) {
 		return "", fmt.Errorf("failed to parse TokyoHot search page: %w", err)
 	}
 
-	targetID := scraperutil.NormalizeID(id)
-	var found string
-	doc.Find("a[href*='/product/']").EachWithBreak(func(_ int, a *goquery.Selection) bool {
+	// Only product detail links count: the page also links /product/?...
+	// filters, including a "clear search" chip whose text is the query.
+	// A card names its title by its link (/product/n1234/) and by its
+	// product number ("作品番号: n1234"); its free text is not used, since
+	// titles carry tokens like "part12".
+	picker := scraperutil.NewMovieIDPicker(id)
+	doc.Find("a[href*='/product/']").Each(func(_ int, a *goquery.Selection) {
 		href := strings.TrimSpace(a.AttrOr("href", ""))
-		if href == "" || strings.Contains(href, "?q=") {
-			return true
+		m := productDetailHrefRe.FindStringSubmatch(href)
+		if m == nil {
+			return
 		}
-		card := a.Closest("a")
-		text := scraperutil.CleanString(card.Text() + " " + a.Text())
-		cand := extractID(text)
-		if cand == "" {
-			cand = extractID(href)
+		number := ""
+		if n := productNumberRe.FindStringSubmatch(a.Text()); n != nil {
+			number = n[1]
 		}
-		if cand != "" && scraperutil.NormalizeID(cand) == targetID {
-			found = scraperutil.ResolveURL(s.baseURL, href)
-			return false
-		}
-		return true
+		picker.Offer(scraperutil.ResolveURL(s.baseURL, href), m[1], number)
 	})
 
-	if found == "" {
-		candidates := make([]string, 0, 1)
-		doc.Find("a[href*='/product/']").Each(func(_ int, a *goquery.Selection) {
-			href := strings.TrimSpace(a.AttrOr("href", ""))
-			if href == "" || strings.Contains(href, "?q=") {
-				return
-			}
-			if strings.Contains(href, "/product/") && !strings.Contains(href, "type=genre") {
-				candidates = append(candidates, scraperutil.ResolveURL(s.baseURL, href))
-			}
-		})
-		if len(candidates) == 1 {
-			found = candidates[0]
-		}
-	}
-
-	if found == "" {
+	// A lone result that does not carry the requested ID is another title
+	// (BKS-016 used to resolve to an unrelated product), so it is not taken.
+	found, ok := picker.Pick()
+	if !ok {
 		return "", models.NewScraperNotFoundError("TokyoHot", fmt.Sprintf("movie %s not found on TokyoHot", id))
 	}
 
@@ -298,7 +251,20 @@ func (s *scraper) Search(ctx context.Context, id string) (*models.ScraperResult,
 		return nil, fmt.Errorf("failed to parse TokyoHot detail page: %w", err)
 	}
 
-	return parseDetailPage(doc, detailURL, id, s.language), nil
+	result := parseDetailPage(doc, detailURL, id, s.language)
+	if pageID := detailPageID(doc, result); !scraperutil.IsHTTPURL(id) && scraperutil.MovieIDsConflict(pageID, id) {
+		return nil, models.NewScraperNotFoundError("TokyoHot", fmt.Sprintf("TokyoHot page is %s, not %s", pageID, id))
+	}
+	return result, nil
+}
+
+// detailPageID is the ID a detail page states: the labeled ID in full
+// (extractID cuts IPX-535HD to IPX-535H), else the parsed one.
+func detailPageID(doc *goquery.Document, result *models.ScraperResult) string {
+	if fields := strings.Fields(extractInfoDD(doc, productIDLabels)); len(fields) > 0 {
+		return fields[0]
+	}
+	return result.ID
 }
 
 // ParseHTML parses a TokyoHot detail page from a goquery.Document.
@@ -321,7 +287,7 @@ func parseDetailPage(doc *goquery.Document, sourceURL, fallbackID, language stri
 	result.Title = title
 	result.OriginalTitle = title
 
-	if id := extractInfoDD(doc, []string{"Product ID", "品番", "商品番号"}); id != "" {
+	if id := extractInfoDD(doc, productIDLabels); id != "" {
 		result.ID = strings.ToUpper(extractID(id))
 	}
 	if result.ID == "" {
@@ -358,7 +324,7 @@ func parseDetailPage(doc *goquery.Document, sourceURL, fallbackID, language stri
 	}
 
 	result.Maker = extractInfoLinkValue(doc, []string{"メーカー", "Maker", "Studio"})
-	result.Series = extractInfoLinkValue(doc, []string{"シリーズ", "Series", "Genre"})
+	result.Series = extractInfoLinkValue(doc, []string{"シリーズ", "Series"})
 	result.Description = scraperutil.CleanString(doc.Find("div.sentence").First().Text())
 
 	result.Actresses = extractActresses(doc)
@@ -493,11 +459,15 @@ func extractGenres(doc *goquery.Document) []string {
 }
 
 func extractCoverURL(doc *goquery.Document, base string) string {
+	// The full-size jacket is linked, not shown (an <img> list_image on the
+	// page is a recommended product's thumbnail, so it is never used); the
+	// player poster is this title's own 820x462 frame.
 	patterns := []string{
+		"a[href*='/jacket/']",
 		"img[src*='jacket']",
-		"img[src*='list_image']",
 		"video[poster]",
 		"dl8-video[poster]",
+		"[data-sample-player][data-poster]",
 		"meta[property='og:image']",
 	}
 
@@ -507,10 +477,14 @@ func extractCoverURL(doc *goquery.Document, base string) string {
 			continue
 		}
 		attr := "src"
-		if strings.Contains(sel, "poster") {
+		switch {
+		case strings.HasPrefix(sel, "a["):
+			attr = "href"
+		case strings.Contains(sel, "data-poster"):
+			attr = "data-poster"
+		case strings.Contains(sel, "poster"):
 			attr = "poster"
-		}
-		if strings.HasPrefix(sel, "meta") {
+		case strings.HasPrefix(sel, "meta"):
 			attr = "content"
 		}
 		raw := scraperutil.CleanString(node.AttrOr(attr, ""))
@@ -599,28 +573,19 @@ func (s *scraper) applyLanguage(rawURL string) string {
 }
 
 func (s *scraper) fetchPageCtx(ctx context.Context, targetURL string) (string, int, error) {
-	if err := s.rateLimiter.Wait(ctx); err != nil {
-		return "", 0, err
-	}
-
-	resp, err := s.client.R().SetContext(ctx).Get(targetURL)
-	if err != nil {
-		return "", 0, err
-	}
-	html := resp.String()
-	if resp.StatusCode() == 200 && challengedetect.IsCloudflareChallengePage(html) {
-		return "", resp.StatusCode(), models.NewScraperChallengeError(
-			"TokyoHot",
-			"TokyoHot returned a Cloudflare challenge page (request blocked; adjust proxy/IP)",
-		)
-	}
-	return html, resp.StatusCode(), nil
+	return scraperutil.FetchHTML(ctx, s.rateLimiter, s.client, targetURL, "TokyoHot", true)
 }
 
 func extractID(v string) string {
-	m := regexp.MustCompile(`([A-Za-z]+-?\d+[A-Za-z]?)`).FindStringSubmatch(v)
-	if len(m) > 1 {
-		return strings.ToUpper(strings.ReplaceAll(m[1], "_", "-"))
+	v = strings.TrimSpace(v)
+	if u := scraperutil.ParseHTTPURL(v); u != nil {
+		v = u.Path
+	}
+	if m := idHyphenRegex.FindStringSubmatch(v); len(m) > 1 {
+		return strings.ToUpper(m[1])
+	}
+	if m := idCompactRegex.FindStringSubmatch(v); len(m) > 1 {
+		return strings.ToUpper(m[1])
 	}
 	return ""
 }

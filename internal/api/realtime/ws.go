@@ -25,6 +25,10 @@ func handleWebSocket(rt *core.APIRuntime) gin.HandlerFunc {
 		}
 
 		runtime := rt.GetRuntime()
+		if runtime == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "websocket hub unavailable"})
+			return
+		}
 		wsHub := runtime.WebSocketHub()
 		if wsHub == nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "websocket hub unavailable"})
@@ -57,9 +61,11 @@ func handleWebSocket(rt *core.APIRuntime) gin.HandlerFunc {
 		}
 
 		client := ws.NewClient(conn)
-		wsHub.Register(client)
+		if !wsHub.Register(client) {
+			_ = conn.Close()
+			return
+		}
 
-		// Start pumps
 		go client.WritePump()
 		go client.ReadPump(wsHub)
 	}

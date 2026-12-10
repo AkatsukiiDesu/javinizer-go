@@ -25,7 +25,17 @@ import (
 
 const imageAcceptHeader = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
 
-func (d *Downloader) download(ctx context.Context, url, destPath string, mediaType MediaType, options ...any) (finalResult *DownloadResult, finalErr error) {
+const defaultMediaMaxRetries = 2
+
+func (d *Downloader) download(ctx context.Context, url, destPath string, mediaType MediaType, options ...any) (*DownloadResult, error) {
+	return d.downloadAttempts(ctx, url, destPath, mediaType, 0, options...)
+}
+
+func (d *Downloader) downloadWithRetry(ctx context.Context, url, destPath string, mediaType MediaType, options ...any) (*DownloadResult, error) {
+	return d.downloadAttempts(ctx, url, destPath, mediaType, defaultMediaMaxRetries, options...)
+}
+
+func (d *Downloader) downloadAttempts(ctx context.Context, url, destPath string, mediaType MediaType, maxRetries int, options ...any) (finalResult *DownloadResult, finalErr error) {
 	startTime := time.Now()
 	overwriteExisting, dedup := resolveDownloadOptions(options)
 	owner := resolveDownloadOwnerOptions(options)
@@ -92,8 +102,6 @@ func (d *Downloader) download(ctx context.Context, url, destPath string, mediaTy
 		return result, nil
 	}
 
-	// Prepare the destination before constructing the request. Both failures
-	// report the elapsed preparation time through the same result path.
 	var req *http.Request
 	failure := "failed to create directory: %w"
 	err := d.fs.MkdirAll(filepath.Dir(destPath), config.DirPerm)
@@ -119,6 +127,40 @@ func (d *Downloader) download(ctx context.Context, url, destPath string, mediaTy
 	}
 	if referer := resolveDownloadReferer(url); referer != "" {
 		req.Header.Set("Referer", referer)
+	}
+
+	if maxRetries <= 0 {
+		return d.downloadOnce(ctx, req, url, destPath, mediaType, startTime, result.Size, options)
+	}
+
+	op := &retryableOperation{
+		initialDelay: 100 * time.Millisecond,
+		maxDelay:     10 * time.Second,
+	}
+
+	lastResult := result
+	retryErr := op.ExecuteWithRetry(ctx, func() error {
+		res, attemptErr := d.downloadOnce(ctx, req.Clone(ctx), url, destPath, mediaType, startTime, result.Size, options)
+		lastResult = res
+		return attemptErr
+	}, maxRetries, redactURL(url))
+
+	if retryErr != nil {
+		lastResult.Error = retryErr
+		lastResult.Duration = time.Since(startTime)
+		return lastResult, retryErr
+	}
+
+	return lastResult, nil
+}
+
+func (d *Downloader) downloadOnce(ctx context.Context, req *http.Request, url, destPath string, mediaType MediaType, startTime time.Time, initialSize int64, options []any) (*DownloadResult, error) {
+	result := &DownloadResult{
+		URL:        url,
+		LocalPath:  destPath,
+		Type:       mediaType,
+		Size:       initialSize,
+		Downloaded: false,
 	}
 
 	resp, err := d.httpClient.Do(req)
@@ -191,6 +233,12 @@ func (d *Downloader) download(ctx context.Context, url, destPath string, mediaTy
 		result.Error = fmt.Errorf("%w: downloaded %d of %d bytes for %s (truncated)", errDownloadTruncated, written, resp.ContentLength, url)
 		result.Duration = time.Since(startTime)
 		return result, result.Error
+	}
+
+	// Shrink oversized artwork before validation so the install provenance
+	// snapshot below already describes the final bytes.
+	if d.shouldCompressImage(mediaType, options) {
+		tempPath, written, _ = d.compressDownloadedImage(tempPath, destPath, written, url)
 	}
 
 	validatedInfo, validatedHandle, err := validateDownloadedMedia(d.fs, tempPath, resp.Header.Get("Content-Type"), destPath)
@@ -396,6 +444,17 @@ func validateDownloadedMedia(fs afero.Fs, tempPath, contentType, destPath string
 	return info, f, nil
 }
 
+// ValidateMediaFile checks that tempPath is not an HTML, JSON, XML, or text
+// error document disguised as media.
+func ValidateMediaFile(fs afero.Fs, tempPath, contentType, destPath string) error {
+	_, handle, err := validateDownloadedMedia(fs, tempPath, contentType, destPath)
+	if err != nil {
+		return err
+	}
+	_ = handle.Close()
+	return nil
+}
+
 func resolveDownloadOptions(options []any) (bool, *sync.Map) {
 	var overwriteExisting bool
 	var dedup *sync.Map
@@ -596,7 +655,7 @@ func ReleaseDownloadOwnerClaim(dedup *sync.Map, logicalKey, ownerKey string) {
 func uniqueTempPath(destPath, suffix string) string {
 	buf := make([]byte, 8)
 	_, _ = rand.Read(buf)
-	return destPath + "." + hex.EncodeToString(buf) + "." + suffix
+	return fsutil.HiddenTempPath(destPath, "."+hex.EncodeToString(buf)+"."+suffix)
 }
 
 // downloadTempClaimTries bounds the exclusive temp-name claim loop; every
@@ -617,6 +676,7 @@ func createDownloadTempFile(fs afero.Fs, destPath string) (string, afero.File, e
 		outFile, err := fs.OpenFile(tempPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
 		switch {
 		case err == nil:
+			fsutil.SetHiddenAttribute(fs, tempPath)
 			return tempPath, outFile, nil
 		case os.IsExist(err):
 			continue // a racer (or a stale shard) owns this draw — draw again
@@ -710,6 +770,25 @@ func (e *statusError) Error() string {
 	return fmt.Sprintf("HTTP %d", e.statusCode)
 }
 
+// IsRetryableStatusCode reports whether an HTTP status code is transient and safe to retry.
+func IsRetryableStatusCode(statusCode int) bool {
+	switch statusCode {
+	case http.StatusServiceUnavailable,
+		http.StatusInternalServerError,
+		http.StatusTooManyRequests,
+		http.StatusGatewayTimeout,
+		http.StatusRequestTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsRetryableError reports whether an error is transient and safe to retry.
+func IsRetryableError(err error) bool {
+	return isRetryableError(err)
+}
+
 // isRetryableError determines if an error is retryable (503, 500, 429, network errors)
 // Returns false for non-retryable errors (404, 403, 401, 400)
 func isRetryableError(err error) bool {
@@ -719,19 +798,7 @@ func isRetryableError(err error) bool {
 
 	var sErr *statusError
 	if errors.As(err, &sErr) {
-		switch sErr.statusCode {
-		case http.StatusServiceUnavailable, // 503
-			http.StatusInternalServerError, // 500
-			http.StatusTooManyRequests:     // 429
-			return true
-		case http.StatusNotFound, // 404
-			http.StatusForbidden,    // 403
-			http.StatusUnauthorized, // 401
-			http.StatusBadRequest:   // 400
-			return false
-		default:
-			return false
-		}
+		return IsRetryableStatusCode(sErr.statusCode)
 	}
 
 	if errors.Is(err, errDownloadStalled) ||

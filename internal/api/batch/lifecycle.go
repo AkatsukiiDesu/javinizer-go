@@ -6,13 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/spf13/afero"
+
+	"github.com/javinizer/javinizer-go/internal/api/apperrors"
 	"github.com/javinizer/javinizer-go/internal/api/contracts"
 	"github.com/javinizer/javinizer-go/internal/api/core"
 	"github.com/javinizer/javinizer-go/internal/logging"
@@ -20,7 +22,6 @@ import (
 	"github.com/javinizer/javinizer-go/internal/worker"
 	"github.com/javinizer/javinizer-go/internal/worker/jobpersist"
 	"github.com/javinizer/javinizer-go/internal/worker/resultstore"
-	"github.com/spf13/afero"
 )
 
 // batchScrape godoc
@@ -54,13 +55,20 @@ func batchScrape(rt *core.APIRuntime) gin.HandlerFunc {
 
 		// Security: Validate all submitted files against directory security settings
 		deps := rt.Deps()
-		snap := rt.Snapshot()
+		snap, snapErr := rt.SnapshotForProfile(c.Request.Context(), req.ProfileID)
+		if snapErr != nil {
+			if errors.Is(snapErr, core.ErrProfileNotFound) {
+				c.JSON(http.StatusNotFound, contracts.ErrorResponse{Error: "profile not found"})
+				return
+			}
+			c.JSON(http.StatusBadRequest, contracts.ErrorResponse{Error: snapErr.Error()})
+			return
+		}
 		apiCfg := snap.APIConfig()
 		secCfg := apiCfg.SecurityConfig()
+		validator := core.NewPathValidatorWithUNC(deps.GetFs(), secCfg.AllowedDirectories, secCfg.DeniedDirectories, secCfg.AllowUNC, secCfg.AllowedUNCServers)
 		for _, filePath := range req.Files {
-			dir := filepath.Dir(filePath)
-			if !isDirAllowed(deps.GetFs(), dir, secCfg) {
-				// Security: Don't leak directory paths in error messages
+			if _, err := validator.ValidateFile(filePath); err != nil && !apperrors.IsPathError(err, apperrors.ErrPathNotExist) {
 				c.JSON(http.StatusForbidden, contracts.ErrorResponse{Error: "Access denied to requested directory"})
 				return
 			}
@@ -100,10 +108,13 @@ func batchScrape(rt *core.APIRuntime) gin.HandlerFunc {
 			Strict:           req.Strict,
 			Force:            req.Force,
 			ManualInputs:     sanitizedManualInputs,
+			ProfileID:        req.ProfileID,
 		})
 		if err != nil {
 			status := http.StatusBadRequest
-			if req.ShowOfflineEvidence && (errors.Is(err, core.ErrOfflineEvidenceShuttingDown) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			if errors.Is(err, core.ErrProfileNotFound) {
+				status = http.StatusNotFound
+			} else if req.ShowOfflineEvidence && (errors.Is(err, core.ErrOfflineEvidenceShuttingDown) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 				status = http.StatusServiceUnavailable
 			}
 			c.JSON(status, contracts.ErrorResponse{Error: err.Error()})
@@ -132,14 +143,14 @@ func getBatchJob(rt *core.APIRuntime) gin.HandlerFunc {
 		includeData := c.Query("include_data") == "true"
 
 		if includeData {
-			getBatchJobFull(deps, c, jobID)
+			getBatchJobFull(rt, deps, c, jobID)
 		} else {
 			getBatchJobSlim(deps, c, jobID)
 		}
 	}
 }
 
-func getBatchJobFull(deps *core.APIDeps, c *gin.Context, jobID string) {
+func getBatchJobFull(rt *core.APIRuntime, deps *core.APIDeps, c *gin.Context, jobID string) {
 	job, ok := deps.GetJobStore().GetJob(jobID)
 	if !ok {
 		c.JSON(http.StatusNotFound, contracts.ErrorResponse{Error: jobNotFoundMessage, Code: jobNotFoundCode, Params: map[string]any{jobIDKey: jobID}})
@@ -153,7 +164,37 @@ func getBatchJobFull(deps *core.APIDeps, c *gin.Context, jobID string) {
 		c.JSON(http.StatusInternalServerError, contracts.ErrorResponse{Error: fmt.Sprintf("failed to refresh batch movie projections: %v", err)})
 		return
 	}
-	c.JSON(http.StatusOK, buildBatchJobResponse(job))
+	resp := buildBatchJobResponse(job)
+	projectJobDisplayTitles(c.Request.Context(), rt, job, resp)
+	enrichBatchJobResponse(c.Request.Context(), deps, resp)
+	c.JSON(http.StatusOK, resp)
+}
+
+func projectJobDisplayTitles(ctx context.Context, rt *core.APIRuntime, job *worker.BatchJobStatus, resp *contracts.BatchJobResponse) {
+	if rt == nil || job == nil || resp == nil {
+		return
+	}
+	if job.Status == models.JobStatusOrganized || job.Status == models.JobStatusReverted {
+		return
+	}
+	snap, err := snapshotForJobID(ctx, rt, job.ID.String())
+	if err != nil || snap == nil {
+		return
+	}
+	factory, err := snap.WorkflowFactory()
+	if err != nil || factory == nil {
+		return
+	}
+	for filePath, result := range job.Results {
+		if result == nil || result.Movie == nil {
+			continue
+		}
+		respResult := resp.Results[filePath]
+		if respResult == nil || respResult.Movie == nil {
+			continue
+		}
+		respResult.Movie.DisplayTitle = factory.RenderDisplayTitle(ctx, result.Movie)
+	}
 }
 
 func refreshBatchJobMovies(c *gin.Context, deps *core.APIDeps, job *worker.BatchJobStatus) error {
@@ -203,12 +244,8 @@ func refreshBatchJobMovies(c *gin.Context, deps *core.APIDeps, job *worker.Batch
 	if !ok {
 		return fmt.Errorf("job %s vanished during authoritative movie refresh", job.ID)
 	}
-	marker, ok := live.(interface{ MarkPersistedMovie(string, string, uint64) })
-	if !ok {
-		return fmt.Errorf("job %s cannot record authoritative movie refresh", job.ID)
-	}
 	for _, item := range refreshed {
-		marker.MarkPersistedMovie(item.filePath, item.result.ResultID, item.result.Revision)
+		live.MarkPersistedMovie(item.filePath, item.result.ResultID, item.result.Revision)
 	}
 	for _, item := range refreshed {
 		job.Results[item.filePath] = item.result
@@ -226,7 +263,9 @@ func getBatchJobSlim(deps *core.APIDeps, c *gin.Context, jobID string) {
 	logging.Debugf("[GET /batch/%s] Returning slim job with %d results, completed=%d, failed=%d",
 		jobID, len(status.Results), status.Completed, status.Failed)
 
-	c.JSON(http.StatusOK, buildBatchJobSlimResponse(status))
+	resp := buildBatchJobSlimResponse(status)
+	enrichBatchJobSlimResponse(c.Request.Context(), deps, resp)
+	c.JSON(http.StatusOK, resp)
 }
 
 // cancelBatchJob godoc

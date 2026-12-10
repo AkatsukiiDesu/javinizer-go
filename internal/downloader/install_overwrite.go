@@ -138,196 +138,66 @@ func copyBackupToDestNoReplace(fsys afero.Fs, backup, dest string) error {
 }
 
 func copyBackupToDestPublish(fsys afero.Fs, backup, dest string, publish func(afero.Fs, string, string) error, noReplace bool, armedFacts *models.ReplacementBackupFacts) (rollbackCopyFacts, error) {
-	// Validate the path before opening it: Stat/Open would follow a hostile
-	// backup symlink and copy its target into the media directory.
-	sourceInfo, err := lstatRestoreSource(fsys, backup)
+	src, sourceInfo, openedInfo, err := fsutil.OpenVerifiedRegularFile(fsutil.OpenVerifiedRegularFileSpec{
+		FS:                  fsys,
+		Path:                backup,
+		OpenFn:              restoreOpenReplacementSource,
+		RecheckSymlinkOnErr: true,
+		KindLabel:           "backup",
+		OpenErrPrefix:       "open backup",
+		StatErrPrefix:       "stat opened backup",
+		Refuse:              refuseRestoreSource,
+	})
 	if err != nil {
-		return rollbackCopyFacts{}, fmt.Errorf("open backup: %w", err)
-	}
-	if sourceInfo == nil {
-		return rollbackCopyFacts{}, refuseRestoreSource(backup, "filesystem returned no file information")
-	}
-	if sourceInfo.Mode()&os.ModeSymlink != 0 {
-		return rollbackCopyFacts{}, refuseRestoreSource(backup, "backup is a symlink")
-	}
-	if !sourceInfo.Mode().IsRegular() {
-		return rollbackCopyFacts{}, refuseRestoreSource(backup, fmt.Sprintf("backup is not a regular file (mode %s)", sourceInfo.Mode()))
-	}
-
-	// The open itself is platform-specific (see downloader.go's
-	// restoreOpenReplacementSource): POSIX passes O_NOFOLLOW through OsFs to
-	// os.OpenFile; Windows opens with FILE_FLAG_OPEN_REPARSE_POINT and refuses
-	// a reparse point on the returned handle. MemMapFs has no symlink
-	// representation and safely ignores the protection; the Lstat gate above
-	// remains its available protection.
-	src, err := restoreOpenReplacementSource(fsys, backup)
-	if err != nil {
-		// A no-follow open can report the race before a handle exists. Recheck
-		// with Lstat so a path that became a symlink is reported as the same
-		// safe refusal posture as the pre-open gate; unrelated open errors keep
-		// their original classification for callers and retries.
-		if currentInfo, lerr := lstatRestoreSource(fsys, backup); lerr == nil && currentInfo != nil && currentInfo.Mode()&os.ModeSymlink != 0 {
-			return rollbackCopyFacts{}, refuseRestoreSource(backup, "backup became a symlink before open")
-		}
-		return rollbackCopyFacts{}, fmt.Errorf("open backup: %w", err)
+		return rollbackCopyFacts{}, err
 	}
 	defer func() { _ = src.Close() }()
 
-	// File.Stat is fstat for afero.OsFs. Verify the object actually opened is
-	// still regular, and compare identity when the platform exposes Dev/Ino.
-	openedInfo, err := src.Stat()
-	if err != nil {
-		return rollbackCopyFacts{}, fmt.Errorf("stat opened backup: %w", err)
-	}
-	if openedInfo == nil || openedInfo.Mode()&os.ModeSymlink != 0 || !openedInfo.Mode().IsRegular() {
-		return rollbackCopyFacts{}, refuseRestoreSource(backup, "opened object is not a regular file")
-	}
-	if sourceDev, sourceIno, sourceOK := restoreSourceIdentity(sourceInfo); sourceOK {
-		if openedDev, openedIno, openedOK := restoreSourceIdentity(openedInfo); openedOK && (sourceDev != openedDev || sourceIno != openedIno) {
-			return rollbackCopyFacts{}, refuseRestoreSource(backup, "opened object differs from the Lstat object")
-		}
-	}
-	// Wave-62 (codex P2, PR#215 finding F2): authenticate the OPENED backup
-	// AGAINST the ORIGINALLY armed identity captured pre-RecordReplacement
-	// (the dev/ino consistency above + the arm-time size/mtime) BEFORE any
-	// bytes reach dest. copyBackupToDestBound re-proved only the CURRENT
-	// backup name, so a foreign file swapped onto the name mid-window was
-	// streamed into the media directory. The copy now refuses up front on a
-	// stamped-facts mismatch (typed ErrTakeAsideForeign — foreign bytes
-	// preserved): whatever currently sits at the backup name stays put and
-	// dest is left intact. A nil/unstamped capture keeps the legacy posture.
 	if armedFacts != nil && armedFacts.ModUnix != 0 {
 		if openedInfo.Size() != armedFacts.Size || openedInfo.ModTime().Unix() != armedFacts.ModUnix {
 			return rollbackCopyFacts{}, fmt.Errorf("rollback backup %s no longer names the armed set-aside (identity mismatch — armed %d bytes @ %d, found %d bytes @ %d); foreign bytes preserved, dest untouched: %w", backup, armedFacts.Size, armedFacts.ModUnix, openedInfo.Size(), openedInfo.ModTime().Unix(), fsutil.ErrTakeAsideForeign)
 		}
 	}
-	// Wave-31 (L2): the backup removal after this copy binds to the exact
-	// object streamed here — history's wave-25 copiedFrom discipline: the
-	// validated pre-open no-follow Lstat object (identity-proven against the
-	// opened handle above), carried as the FileInfo so a foreign plant
-	// swapped onto the backup NAME in the copy→remove window is never
-	// unlinked in its place. On virtual filesystems the infos are live
-	// views, keeping the removal-side comparison self-consistent exactly
-	// like history's gate.
 	facts := rollbackCopyFacts{copied: sourceInfo}
 
-	stagedOrdinal := restoreCopyOrdinal.Add(1)
-	// codex P3 R18h: keep the backup's permission bits through the swap too.
-	mode := openedInfo.Mode().Perm()
-	staged, dstFile, err := fsutil.CreateExclusiveStagingFile(fsys, dest, ".dlrstr", stagedOrdinal, mode)
-	if err != nil {
-		return rollbackCopyFacts{}, fmt.Errorf("stage rollback: %w", err)
-	}
-	buf := make([]byte, 256*1024)
-	// Wave-63 (codex P2, PR#215 finding F1): size+mtime are forgeable, so a
-	// same-size+mtime substitute rode the wave-62 gate. Tee the stream through
-	// sha256 and compare to the armed digest; mismatch discards the staged
-	// copy (dest untouched, foreign preserved) and refuses ErrTakeAsideForeign
-	// before the publish. An unstamped capture keeps the wave-62 posture.
-	digest := sha256.New()
-	if _, cerr := io.CopyBuffer(dstFile, io.TeeReader(src, digest), buf); cerr != nil {
-		// The staged name (dest-adjacent .dlrstr.<ordinal>) is
-		// near-predictable: discard ONLY while it provably names the handle's
-		// inode — a substitute planted in the copy→remove window is preserved
-		// byte-intact (the wave-45 bound cleanup; it closes the handle).
-		fsutil.DiscardFailedExclusiveStaging(fsys, staged, dstFile)
-		return rollbackCopyFacts{}, fmt.Errorf("copy rollback: %w", cerr)
-	}
-	if armedFacts != nil && armedFacts.SHA256 != "" && hex.EncodeToString(digest.Sum(nil)) != armedFacts.SHA256 {
-		fsutil.DiscardFailedExclusiveStaging(fsys, staged, dstFile)
-		return rollbackCopyFacts{}, fmt.Errorf("rollback backup %s sha256 mismatch — armed %s, streamed %s; foreign bytes preserved, dest untouched: %w", backup, armedFacts.SHA256, hex.EncodeToString(digest.Sum(nil)), fsutil.ErrTakeAsideForeign)
-	}
-	// Re-apply the backup's ownership before the swap: a privileged restore of
-	// another account's backup must not leave the restored bytes owned by the
-	// Javinizer account once the backup is deleted. Best-effort —
-	// unprivileged restores cannot chown and must still succeed.
-	// wave-29 (codex P1, PR#215): like history's restore/re-arm staging, every
-	// remaining metadata leg runs THROUGH THE OPEN HANDLE before the publish —
-	// a directory writer renaming the staged name away mid-flow can no longer
-	// redirect chmod/times/chown through a planted link.
-	restoreStagingOwnershipFn(fsys, dstFile, openedInfo)
-	// wave-30 (codex P1, PR#215): the staging tail runs through
-	// fsutil.PublishStagedBound — history's restore/re-arm flows bind the
-	// staged identity ACROSS the publish through the same helper, so the
-	// verify/publish/re-verify discipline cannot drift between the three
-	// funnels. The wave-29 proof alone left a verify→publish window where a
-	// directory writer could plant a substitute that the path publish then
-	// installed at dest before the genuine backup was consumed; the bound
-	// helper holds the handle through the publish (POSIX) and re-verifies
-	// the landed destination, republishing from the handle after a proven
-	// substitution and refusing typed (backup retained) on exhaustion.
-	// wave-31 (codex local round 1, PR#215 finding L1): the Info variant hands
-	// back the post-publish-VERIFIED destination object so the caller can
-	// revalidate dest against exactly the staged object as it landed —
-	// recovery-loop re-stages included — before the backup is removed and the
-	// journal entry retracted.
-	published, pubErr := rollbackPublishStagedBoundInfoFn(fsutil.StagedPublish{
-		FS:          fsys,
-		Publish:     publish,
-		NoReplace:   noReplace,
-		Staged:      staged,
-		Handle:      dstFile,
-		Dest:        dest,
-		Atime:       openedInfo.ModTime(),
-		Mtime:       openedInfo.ModTime(),
-		ApplyTimes:  true,
-		Suffix:      ".dlrstr",
-		NextOrdinal: func() uint64 { return restoreCopyOrdinal.Add(1) },
-	})
-	if pubErr != nil {
-		var timesErr *fsutil.StagingTimesError
-		switch {
-		case errors.Is(pubErr, fsutil.ErrPublishStagedVerify):
-			// Unproven staged name (possible foreign plant): never removed,
-			// handle already closed by the helper — wave-29 posture.
-			return rollbackCopyFacts{}, fmt.Errorf("stage rollback identity: %w", pubErr)
-		case errors.As(pubErr, &timesErr):
-			// Codex P2 (r26 downloader twin): the handle was closed before
-			// this cleanup — pathname removal could delete foreign bytes post-
-			// swap. The staged name is ordinal-salted (.rstr.<n>) so residue
-			// is inert; retain with a warn, never unlink unproven.
-			logging.Warnf("downloader: rollback staged name %s left in place after the times failure (unproven identity) — residue inert", staged)
-			return rollbackCopyFacts{}, fmt.Errorf("stage rollback times: %w", pubErr)
-		case errors.Is(pubErr, fsutil.ErrPublishStagedClose):
-			logging.Warnf("downloader: rollback staged name %s left in place after the close failure (unproven identity) — residue inert", staged)
-			return rollbackCopyFacts{}, fmt.Errorf("close rollback: %w", pubErr)
-		default:
-			// Wave-34 (codex local review round 4, PR#215 finding F3): a
-			// publish failure carrying fsutil.ErrPublishCompleted proves the
-			// DESTINATION already carries the staged bytes while fsutil
-			// DELIBERATELY left the staged name in place — the POSIX hard-link
-			// fallback's staged cleanup could not re-prove it
-			// (fsutil.ErrPublishNoReplaceStagedUnverified: the name may now
-			// address a foreign object swapped on mid-window) or its unlink
-			// failed with the destination rollback failing too (wave-20).
-			// Unlinking here could destroy those possibly-foreign bytes, so
-			// only a provably-unpublished staged copy (our own) is dropped.
-			// r12: the ENOSYS leg (no fd-scoped times primitive on the platform)
-			// joins the completed class with the times SKIPPED after a verified
-			// publish — the successful publish consumed the staged name there,
-			// so the skipped Remove is a no-op on that leg as well.
-			// r15 (codex P2, PR#215 — mirror r14's copyRestoreBytesPublish):
-			// a completed leg carrying a VERIFIED non-nil identity (the
-			// ENOSYS-times-skipped publish — PublishStagedBoundInfo hands back
-			// the post-publish-verified destination stat) means the publish
-			// SUCCEEDED: dest provably carries the restored bytes. Return the
-			// identity so the caller's wave-31 revalidation + backup removal +
-			// journal retraction run like the plain-success leg; on drift the
-			// caller's wave-31 refusal fires. Pre-r15 this returned the error,
-			// so the ConfirmReplacement-failure rollback never removed the backup
-			// nor retracted the entry — the armed journal entry stayed against
-			// the dest forever. A nil identity keeps the legacy discipline below.
-			if fsutil.PublishCompleted(pubErr) && published != nil {
-				facts.restored = installedIdentityFromFileInfo(published)
-				return facts, nil
+	var verifySHA func(string) error
+	if armedFacts != nil && armedFacts.SHA256 != "" {
+		verifySHA = func(streamed string) error {
+			if streamed != armedFacts.SHA256 {
+				return fmt.Errorf("rollback backup %s sha256 mismatch — armed %s, streamed %s; foreign bytes preserved, dest untouched: %w", backup, armedFacts.SHA256, streamed, fsutil.ErrTakeAsideForeign)
 			}
-			if fsutil.PublishCompleted(pubErr) {
-				logging.Warnf("downloader: staged rollback copy %s left in place — publish completed but the staged name could not be re-proven (possibly foreign); manual cleanup advised: %v", staged, pubErr)
-			} else {
-				_ = fsys.Remove(staged)
-			}
-			return rollbackCopyFacts{}, fmt.Errorf("swap rollback: %w", pubErr)
+			return nil
 		}
+	}
+
+	published, _, err := fsutil.StreamVerifiedStaged(fsutil.StreamVerifiedStagedSpec{
+		FS:                      fsys,
+		Src:                     src,
+		Dest:                    dest,
+		Suffix:                  ".dlrstr",
+		Mode:                    openedInfo.Mode().Perm(),
+		NextOrdinal:             func() uint64 { return restoreCopyOrdinal.Add(1) },
+		BufferSize:              256 * 1024,
+		ComputeSHA256:           true,
+		VerifySHA256:            verifySHA,
+		ApplyMetadataFrom:       openedInfo,
+		RestoreOwnershipFn:      restoreStagingOwnershipFn,
+		Publish:                 publish,
+		NoReplace:               noReplace,
+		PublishBoundInfoFn:      rollbackPublishStagedBoundInfoFn,
+		AcceptCompletedWithInfo: true,
+		Labels: fsutil.StagedStreamErrorLabels{
+			StageOpen: "stage rollback",
+			Copy:      "copy rollback",
+			Identity:  "stage rollback identity",
+			Times:     "stage rollback times",
+			Close:     "close rollback",
+			Swap:      "swap rollback",
+			LogPrefix: "downloader: rollback ",
+		},
+	})
+	if err != nil {
+		return rollbackCopyFacts{}, err
 	}
 	facts.restored = installedIdentityFromFileInfo(published)
 	return facts, nil
@@ -389,6 +259,7 @@ func rearmReplacementBackup(fsys afero.Fs, dest, backup string) error {
 func restoreAsideBackup(fsys afero.Fs, destPath, backupPath string) (bool, error) {
 	switch err := fsutil.PublishNoReplace(fsys, backupPath, destPath); {
 	case err == nil:
+		fsutil.ClearHiddenForDestination(fsys, destPath)
 		return true, nil
 	case rollbackRestoreRefused(err):
 		logging.Warnf("downloader: rollback restore of %s refused — %v; backup %s retained in place (foreign/unsupported destination never clobbered, original bytes stay recoverable)", destPath, err, backupPath)
@@ -652,7 +523,7 @@ func destStillHoldsInstalledObject(fsys afero.Fs, destPath string, id installedD
 // opID folded as a hash (never a path component) plus a process-unique
 // ordinal, so stacked same-op or cross-op overwrites never clobber a backup.
 func overwriteBackupPath(destPath, opID string) string {
-	return destPath + backupSuffixForDest + "." + sha1hex8(opID) + "." + strconv.FormatUint(backupOrdinal.Add(1), 16)
+	return fsutil.HiddenSiblingPath(destPath, backupSuffixForDest+"."+sha1hex8(opID)+"."+strconv.FormatUint(backupOrdinal.Add(1), 16))
 }
 
 // sha1hex8 folds an op's identity to 16 lowercase hex chars for backup path
@@ -666,11 +537,7 @@ func sha1hex8(s string) string {
 // symlink, directory, or older backup — as occupied. OsFs uses Lstat, while
 // MemMapFs has no symlink model and safely falls back to Stat.
 func lstatBackupCandidate(fsys afero.Fs, candidate string) (os.FileInfo, error) {
-	if ls, ok := fsys.(afero.Lstater); ok {
-		info, _, err := ls.LstatIfPossible(candidate)
-		return info, err
-	}
-	return fsys.Stat(candidate)
+	return fsutil.LstatIfPossible(fsys, candidate)
 }
 
 // claimOverwriteBackupPath chooses a free destination-adjacent backup name
@@ -742,6 +609,7 @@ func claimOverwriteBackupPath(fsys afero.Fs, destPath, opID string) (string, os.
 				releaseClaimedReservation(fsys, candidate, info)
 				return "", nil, fmt.Errorf("close backup reservation %s: %w", candidate, err)
 			}
+			fsutil.SetHiddenAttribute(fsys, candidate)
 			return candidate, info, nil
 		case os.IsExist(reserveErr):
 			// A foreign claimant won the Lstat-to-OpenFile window; climb.
@@ -1272,6 +1140,9 @@ func (d *Downloader) installOverwritingIdentity(ctx context.Context, stagedPath,
 			pubErr = fsutil.PublishNoReplace(d.fs, stagedPath, destPath)
 		}
 		if !errors.Is(pubErr, fsutil.ErrPublishCollision) {
+			if pubErr == nil {
+				fsutil.ClearHiddenForDestination(d.fs, destPath)
+			}
 			return false, false, pubErr
 		}
 		logging.Warnf("downloader: create install of %s raced a foreign writer — no-replace publish preserved its bytes; reclassifying destination as present", destPath)
@@ -1354,6 +1225,7 @@ func (d *Downloader) installOverwritingIdentity(ctx context.Context, stagedPath,
 	if err := handoffToReservedBackup(d.fs, destPath, backupPath, backupClaim); err != nil {
 		return false, true, fmt.Errorf("failed to set aside existing bytes for %s: %w", destPath, err)
 	}
+	fsutil.SetHiddenAttribute(d.fs, backupPath)
 	// Wave-25 (codex P3 PR#215 finding 2): stamp the journal entry with the
 	// OWNED backup object's identity facts (size + mtime) captured right after
 	// the handoff — history's removal gate later binds its unlink to these
@@ -1590,7 +1462,7 @@ func (d *Downloader) installOverwritingIdentity(ctx context.Context, stagedPath,
 		// and only then is the QUARANTINED object unlinked.
 		hold, rmErr := quarantineRollbackBackupForRemoval(d.fs, backupPath, copyFacts.copied, "install-confirm rollback")
 		if rmErr == nil && !rollbackRestoredDestStillOurs(d.fs, destPath, copyFacts.restored) {
-			if rerr := hold.restore(); rerr != nil {
+			if rerr := hold.Restore(); rerr != nil {
 				// Finding F2 (codex P2 PR#215, mirroring history's wave-36 F3
 				// caller shape): the move-back failed — the journaled backup name
 				// is unowned (a foreign claimant holds it or the publish wedged)
@@ -1599,14 +1471,14 @@ func (d *Downloader) installOverwritingIdentity(ctx context.Context, stagedPath,
 				// stat/copy/remove the foreign occupant at that name, so the
 				// rearm-refused pending kind persists instead (journal-only
 				// retry; the quarantined bytes stay recoverable manually).
-				markRollbackQuarantineRestoreFailed(ctx, ledger, destPath, backupPath, hold.quarantine, rerr)
-				return false, true, fmt.Errorf("install-confirm failed: %w (rollback restore of %s landed but the destination diverged after the backup was quarantined and the verified move-back failed: %v — the journaled backup name is unowned; entry marked restore-pending (rearm-refused), restored bytes recoverable at the quarantine name %s)", cErr, destPath, rerr, hold.quarantine)
+				markRollbackQuarantineRestoreFailed(ctx, ledger, destPath, backupPath, hold.QuarantinePath(), rerr)
+				return false, true, fmt.Errorf("install-confirm failed: %w (rollback restore of %s landed but the destination diverged after the backup was quarantined and the verified move-back failed: %v — the journaled backup name is unowned; entry marked restore-pending (rearm-refused), restored bytes recoverable at the quarantine name %s)", cErr, destPath, rerr, hold.QuarantinePath())
 			}
 			logging.Warnf("downloader: confirm-failure rollback of %s restored the pre-existing bytes but the destination diverged after the backup was quarantined — backup %s restored to its journaled name, journal entry stays armed, destination untouched", destPath, backupPath)
 			return false, true, fmt.Errorf("install-confirm failed: %w (rollback restore of %s landed but the destination diverged after the backup was quarantined; backup restored to %s, journal entry stays armed, destination untouched)", cErr, destPath, backupPath)
 		}
 		if rmErr == nil {
-			rmErr = hold.removeVerified()
+			rmErr = hold.RemoveVerified()
 		}
 		if rmErr != nil {
 			if errors.Is(rmErr, errRollbackQuarantineRestoreFailed) {
@@ -1616,7 +1488,7 @@ func (d *Downloader) installOverwritingIdentity(ctx context.Context, stagedPath,
 				// the armed state as rearm-refused pending (journal-only retry).
 				quarantine := "(unknown)"
 				if hold != nil {
-					quarantine = hold.quarantine
+					quarantine = hold.QuarantinePath()
 				}
 				markRollbackQuarantineRestoreFailed(ctx, ledger, destPath, backupPath, quarantine, rmErr)
 				return false, true, fmt.Errorf("install-confirm failed, rolled back to pre-existing bytes, but backup cleanup failed and the verified move-back also failed: %w (confirmation error: %v; journaled backup name unowned; entry marked restore-pending (rearm-refused), restored bytes recoverable at the quarantine name)", rmErr, cErr)
@@ -1634,5 +1506,6 @@ func (d *Downloader) installOverwritingIdentity(ctx context.Context, stagedPath,
 		}
 		return false, true, fmt.Errorf("install-confirm failed, rolled back to pre-existing bytes: %w", cErr)
 	}
+	fsutil.ClearHiddenForDestination(d.fs, destPath)
 	return false, true, nil
 }

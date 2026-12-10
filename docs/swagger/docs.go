@@ -2364,6 +2364,59 @@ const docTemplate = `{
                 }
             }
         },
+        "/api/v1/browse/thumbnail": {
+            "get": {
+                "description": "Returns a thumbnail for an image or video file inside the allowed directories. Video frames require ffmpeg; 404 when no thumbnail can be produced.",
+                "produces": [
+                    "image/jpeg"
+                ],
+                "tags": [
+                    "file"
+                ],
+                "summary": "Get file thumbnail",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Absolute file path",
+                        "name": "path",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Longest edge in pixels (64-512, default 256)",
+                        "name": "size",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "file"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_javinizer_javinizer-go_internal_api_contracts.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_javinizer_javinizer-go_internal_api_contracts.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_javinizer_javinizer-go_internal_api_contracts.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/api/v1/config": {
             "get": {
                 "description": "Retrieve the current server configuration including all settings for scrapers, output, database, and API. Returns the active configuration with runtime file path.",
@@ -5285,6 +5338,12 @@ const docTemplate = `{
                 "error_code": {
                     "type": "string"
                 },
+                "error_scrapers": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "field_sources": {
                     "type": "object",
                     "additionalProperties": {
@@ -5410,6 +5469,15 @@ const docTemplate = `{
                     "$ref": "#/definitions/github_com_javinizer_javinizer-go_internal_operationmode.OperationMode"
                 },
                 "persist_error": {
+                    "type": "string"
+                },
+                "profile_id": {
+                    "type": "string"
+                },
+                "profile_missing": {
+                    "type": "boolean"
+                },
+                "profile_name": {
                     "type": "string"
                 },
                 "progress": {
@@ -5569,6 +5637,9 @@ const docTemplate = `{
                     "description": "Merge strategy preset: conservative, gap-fill, aggressive (overrides scalar/array strategies)",
                     "type": "string",
                     "example": "conservative"
+                },
+                "profile_id": {
+                    "type": "string"
                 },
                 "scalar_strategy": {
                     "description": "For Update mode: prefer-nfo, prefer-scraper, preserve-existing, fill-missing-only",
@@ -7133,6 +7204,9 @@ const docTemplate = `{
                     "type": "string",
                     "example": "/path/to/videos"
                 },
+                "profile_id": {
+                    "type": "string"
+                },
                 "recursive": {
                     "type": "boolean",
                     "example": true
@@ -8133,6 +8207,22 @@ const docTemplate = `{
                 "fanart_format": {
                     "type": "string"
                 },
+                "image_quality": {
+                    "description": "JPEG quality (1-100) used whenever an image is resized or re-encoded for these limits (default: 85).",
+                    "type": "integer"
+                },
+                "max_image_height": {
+                    "description": "Max height in px for downloaded cover, poster and extrafanart images; 0 = no limit. Taller images are scaled down proportionally and re-encoded at image_quality.",
+                    "type": "integer"
+                },
+                "max_image_size_kb": {
+                    "description": "Max size in KB for downloaded cover, poster and extrafanart images; 0 = no limit. Larger images are re-encoded once as JPEG at image_quality.",
+                    "type": "integer"
+                },
+                "max_image_width": {
+                    "description": "Max width in px for downloaded cover, poster and extrafanart images; 0 = no limit. Wider images are scaled down proportionally and re-encoded at image_quality.",
+                    "type": "integer"
+                },
                 "max_poster_height": {
                     "description": "Max height in px for cropped posters; 0 = no cap (preserve source resolution). When the cropped poster exceeds this height it is downscaled preserving aspect ratio.",
                     "type": "integer"
@@ -8346,7 +8436,7 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "request_timeout_seconds": {
-                    "description": "Overall request timeout in seconds (default: 180)",
+                    "description": "Scraper query budget per movie in seconds (default: 180)",
                     "type": "integer"
                 },
                 "scrape_actress": {
@@ -8354,7 +8444,7 @@ const docTemplate = `{
                     "type": "boolean"
                 },
                 "timeout_seconds": {
-                    "description": "HTTP client timeout in seconds (default: 30)",
+                    "description": "HTTP client timeout in seconds for scrapers without their own timeout (default: 30)",
                     "type": "integer"
                 },
                 "user_agent": {

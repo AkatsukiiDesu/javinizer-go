@@ -95,10 +95,11 @@ edits and save/reload:
 
 - `rate_limit: 0` disables the configured delay between requests.
 - `retry_count: 0` disables configured retries, including R18.dev's rate-limit retry loop.
-- `timeout: 0` bypasses the per-scraper module timeout and retains the client's
-  existing fallback behavior. DMM uses the global `scrapers.timeout_seconds`;
-  the shared HTTP client otherwise defaults to 30 seconds. Zero does not mean
-  an unlimited request timeout.
+  The HTTP client retries a request only when its connection fails before a
+  response arrives. A request that times out fails once and is not retried.
+- `timeout: 0` makes the scraper use the global `scrapers.timeout_seconds`
+  (default 30 seconds), the same as a scraper with no module timeout. Zero does
+  not mean an unlimited request timeout.
 
 A numeric `null` clears the override and inherits the module default. Deprecated
 `request_delay` and `max_retries` remain accepted as aliases for `rate_limit` and
@@ -128,6 +129,8 @@ scrapers:
     - dlgetchu
     - fc2
     - javstash
+    - xcity
+    - avchannel
   proxy:                  # Optional global proxy for all scrapers
     enabled: false
     default_profile: "main"   # Profile used by default when proxy is enabled
@@ -144,9 +147,29 @@ scrapers:
 
 **user_agent**: HTTP User-Agent header sent to scraper websites. Empty by default — Javinizer then sends a Chrome-like User-Agent, and the r18dev scraper automatically uses the `Javinizer (+https://github.com/javinizer/javinizer-go)` UA. Set this only to override the default.
 
-**priority**: Order to query scrapers. First scraper is tried first. If it fails, the next one is attempted. The default list contains all 14 supported scrapers (`r18dev, libredmm, dmm, javlibrary, javdb, javbus, jav321, mgstage, tokyohot, aventertainment, caribbeancom, dlgetchu, fc2, javstash`).
+**priority**: Order to query scrapers. First scraper is tried first. If it fails, the next one is attempted. The default list contains all 16 supported scrapers (`r18dev, libredmm, dmm, javlibrary, javdb, javbus, jav321, mgstage, tokyohot, aventertainment, caribbeancom, dlgetchu, fc2, javstash, xcity, avchannel`).
+
+**Image-only sources** (`xcity`, `avchannel`, both disabled by default) return only a cover/poster, and only when it is larger than the usual DMM package images (xcity: front scan at least 600x800 and spread at least 1000px wide; av-channel: cover at least 1000px wide). Otherwise they report "not found" and the next source is used. To prefer them, enable them and list them first in the per-field priorities:
+
+```yaml
+metadata:
+  priority:
+    cover_url: [xcity, avchannel, r18dev, dmm]
+    poster_url: [xcity, avchannel, r18dev, dmm]
+```
+
+For dual-release titles whose www.dmm.co.jp search only lists the DVD, the `dmm` scraper also looks up the digital release on video.dmm.co.jp and uses its larger package images when one exists.
 
 **proxy**: Global HTTP/SOCKS5 proxy used by all scrapers by default. Define reusable connection profiles under `profiles`, pick the global default with `default_profile`, and enable with `enabled: true`. A direct top-level `url`/`username`/`password` is **not** supported — the config loader rejects those legacy fields. Each scraper can override via `scrapers.<name>.proxy` with `profile: <name>` to reference a profile from `scrapers.proxy.profiles`. FlareSolverr is configured separately at `scrapers.flaresolverr` (global) or `scrapers.<name>.flaresolverr` (per-scraper) — it is **not** nested under `proxy`.
+
+**fallback_only** (per scraper, default `false`): query the scraper only when every other scraper returned nothing for the title. Scrapers are normally all queried at once; fallback-only scrapers run in a second round, so they cost nothing for titles the others already find, at the price of a later answer for titles only they have. Useful for MGStage, which guesses several numeric prefixes (200, 259, 300, ...) for each ID it cannot find:
+
+```yaml
+scrapers:
+  mgstage:
+    enabled: true
+    fallback_only: true
+```
 
 ### R18.dev Scraper
 
@@ -181,6 +204,10 @@ scrapers:
 ```
 
 **scrape_actress**: Whether to scrape actress information from DMM. When unset, inherits the global `scrapers.scrape_actress` (default `true`). DMM actress scraping is slower due to HTML parsing.
+
+When a DMM page has no actress thumbnail, DMM guesses `pics.dmm.co.jp/mono/actjpgs/<romaji>.jpg` names from the actress's reading. The guesses are probed concurrently and routed like downloads (`scrapers.dmm.download_proxy`, else `proxy`), and the result, including "no thumbnail", is remembered per actress until restart.
+
+**actress_thumb_from_db** (default `false`): before guessing, reuse the thumbnail already stored for the actress (by DMM ID) in the local database. An empty stored thumbnail is still probed, because it may only mean no source had one when the actress was saved. Has no effect in `scrape --output json`, which runs without a database.
 
 **Pros**:
 - Official source
@@ -1471,8 +1498,8 @@ api:
 scrapers:
   user_agent: ""  # Default: Chrome-like UA. r18dev uses the Javinizer UA automatically.
   referer: "https://www.dmm.co.jp/"
-  timeout_seconds: 30          # per-HTTP-request timeout (1–300, default 30)
-  request_timeout_seconds: 180 # overall scrape operation timeout (1–600, default 180); wraps each scraper Search()/Scrape() call as a nested context within performance.worker_timeout
+  timeout_seconds: 30          # per-HTTP-request timeout for every scraper without its own `timeout` (1–300, default 30)
+  request_timeout_seconds: 180 # time allowed for all scrapers to answer for one movie (1–600, default 180); a scraper still running then fails as timed out and the other scrapers' results are kept
   priority:
     - r18dev
     - libredmm
@@ -1488,6 +1515,8 @@ scrapers:
     - dlgetchu
     - fc2
     - javstash
+    - xcity
+    - avchannel
   scrape_actress: true
   flaresolverr:
     enabled: false
@@ -1543,6 +1572,8 @@ file_matching:
 
 For `center` and `fit`, `max_poster_height` must be 0 (uncapped) or at least 3. Output height is rounded down to a multiple of 3 when capped to preserve exact integer 2:3 dimensions. Minimum output is 2×3 pixels; tiny inputs may be enlarged by `center`. New modes reject outputs exceeding 16 Mi pixels to prevent excessive canvas allocation, including very tall or narrow sources. Set `max_poster_height: 1500` (or another cap at most 5016) if this limit is reached. Review source previews for these modes are not a generated-output guarantee: automatic fallback is applied during processing. Manual crop adjustments still take precedence.
 
+`output.max_image_width` / `output.max_image_height` and `output.max_image_size_kb` limit downloaded cover, poster and extrafanart images (0, the default, disables each limit). An image larger than the width x height box is scaled down proportionally to fit it (with a 3000x3000 box, 4000x2000 becomes 3000x1500); an image larger than the size limit is re-encoded. In both cases, and when both apply, the image is decoded once and encoded once as JPEG at `output.image_quality` (1–100, default 85); the result is not re-checked, so choose a resolution cap that lands under the size cap at that quality. Images within all limits are left untouched, and so is an image whose size-only re-encode would not come out smaller. Posters cropped from a cover are fitted to the same limits after cropping; the cover itself is kept as downloaded for cropping, so manual crop bounds stay valid. Re-encoding is skipped for destinations without a `.jpg`/`.jpeg` name. This is useful with high-resolution sources such as `xcity`, whose spreads can exceed 5 MB.
+
 ### Output Defaults
 
 ```yaml
@@ -1556,6 +1587,11 @@ output:
   # Max height in pixels for cropped posters. 0 = no cap (preserve source resolution).
   # When a cropped poster exceeds this height, it is downscaled preserving aspect ratio.
   max_poster_height: 0
+  # Limits for downloaded cover, poster and extrafanart images. 0 = no limit.
+  max_image_width: 0
+  max_image_height: 0
+  max_image_size_kb: 0
+  image_quality: 85
   # Automatic fallback only; native posters and manual crops are unchanged.
   # legacy: existing behavior; center: centered 2:3 crop; fit: full image with dark padding.
   poster_fallback_mode: legacy

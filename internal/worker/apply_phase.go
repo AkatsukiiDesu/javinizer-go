@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -45,7 +46,7 @@ const applyBudgetFloor = time.Duration(0)
 // applyFailureWritebackTimeout bounds database work for terminal bookkeeping
 // after the apply context expires. Existing family/result-store mutexes are
 // context-unaware. This never extends the workflow's artifact-publication budget.
-const applyFailureWritebackTimeout = 5 * time.Second
+var applyFailureWritebackTimeout = 5 * time.Second
 
 type applyPhase struct{}
 
@@ -333,10 +334,37 @@ func refreshApplyMovieIdentity(ctx context.Context, repo database.MovieRepositor
 			continue
 		}
 		refreshed := persisted.Clone()
+		preserveApplyJobLocalState(fileResult.Movie, refreshed)
 		fileResult.Movie = refreshed
 		known[strings.TrimSpace(refreshed.ContentID)] = true
 	}
 	return known
+}
+
+func preserveApplyJobLocalState(cur, refreshed *models.Movie) {
+	if cur.Poster.PosterURL == refreshed.Poster.PosterURL {
+		hasManualCrop := cur.Poster.PosterCropBounds != nil ||
+			(!cur.Poster.ShouldCropPoster && cur.Poster.CroppedPosterURL != "" &&
+				(cur.Poster.OriginalCroppedPosterURL != "" || cur.Poster.OriginalShouldCropPoster != nil || cur.Poster.CroppedPosterURL != refreshed.Poster.CroppedPosterURL))
+		if hasManualCrop {
+			clonedPoster := cur.Poster.Clone()
+			refreshed.Poster.PosterCropBounds = clonedPoster.PosterCropBounds
+			refreshed.Poster.PosterCropSourceFull = clonedPoster.PosterCropSourceFull
+			refreshed.Poster.CroppedPosterURL = clonedPoster.CroppedPosterURL
+			refreshed.Poster.ShouldCropPoster = clonedPoster.ShouldCropPoster
+			refreshed.Poster.OriginalPosterURL = clonedPoster.OriginalPosterURL
+			refreshed.Poster.OriginalCroppedPosterURL = clonedPoster.OriginalCroppedPosterURL
+			refreshed.Poster.OriginalShouldCropPoster = clonedPoster.OriginalShouldCropPoster
+			refreshed.Poster.OriginalCoverURL = clonedPoster.OriginalCoverURL
+		}
+	}
+	if rc, present := cur.RenderingCredits(); present &&
+		cur.ID == refreshed.ID &&
+		cur.ContentID == refreshed.ContentID &&
+		cur.RenderGeneration == refreshed.RenderGeneration &&
+		reflect.DeepEqual(cur.Credits, refreshed.Credits) {
+		refreshed.SetRenderCredits(rc)
+	}
 }
 
 // markCollisionGateFailure publishes a collision gate block through the ordinary per-file failure lane.
@@ -529,19 +557,9 @@ func (p *applyPhase) Run(ctx context.Context, inputs applyPhaseInputs, cfg Apply
 	// claims before any goroutine starts; the first file path owns each folded
 	// movie key, while failed owners still release the claim for retry.
 	sort.Slice(items, func(i, j int) bool { return items[i].filePath < items[j].filePath })
-	owners := make(map[string]string, len(items))
-	for _, item := range items {
-		key := strings.ToLower(strings.TrimSpace(item.movie.ID))
-		if key != "" {
-			if _, exists := owners[key]; !exists {
-				owners[key] = item.filePath
-			}
-		}
-	}
 	total := len(items)
 	var processed int64
 	inputs.Dedup = &sync.Map{}
-	downloader.PrimeDownloadOwners(inputs.Dedup, owners)
 	// One intra-batch duplicate preflight registry per apply run (#224 phase
 	// E): every file's plan registers its proven-equal canonical destination
 	// key so same-batch target collisions surface as plan conflicts — or, when
@@ -583,6 +601,20 @@ func (p *applyPhase) Run(ctx context.Context, inputs applyPhaseInputs, cfg Apply
 		}
 		items = ordered
 	}
+	owners := make(map[string]string, len(items))
+	for _, item := range items {
+		prep := prepared[item.filePath]
+		if !prep.execute || prep.hookOutcome != nil {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(prep.cmd.DedupLogicalKey))
+		if key != "" {
+			if _, exists := owners[key]; !exists {
+				owners[key] = item.filePath
+			}
+		}
+	}
+	downloader.PrimeDownloadOwners(inputs.Dedup, owners)
 	artifactOwners := make(map[string][]string)
 	for _, item := range items {
 		artifactOwners[artifactMovieKey(item)] = append(artifactOwners[artifactMovieKey(item)], item.filePath)
@@ -1050,9 +1082,7 @@ func interpretApplyResult(
 		}
 
 		if isCancelled {
-			if result != nil && result.OrganizeResult != nil {
-				auditOrganizeSuccess(inputs, movie, filePath, result, cfg)
-			}
+			auditApply(inputs, cfg, movie, filePath, result, applyErr)
 			// and do NOT invoke OnFileFailed, otherwise the review page records
 			// the file as failed and offers a Retry path despite the persisted
 			// result being Cancelled.
@@ -1084,9 +1114,7 @@ func interpretApplyResult(
 		}
 		outcome.Failed = true
 		outcome.ErrorMsg = errMsg
-		if !cfg.OrganizeOptions.Skip || (result != nil && result.OrganizeResult != nil) {
-			auditOrganizeFailure(inputs, movie, filePath, result, applyErr, cfg)
-		}
+		auditApply(inputs, cfg, movie, filePath, result, applyErr)
 		return outcome
 	}
 
@@ -1125,9 +1153,7 @@ func interpretApplyResult(
 		if cfg.OnFileSkipped != nil {
 			cfg.OnFileSkipped(filePath)
 		}
-		auditCtx, cancel := historyAuditContext()
-		defer cancel()
-		recordHistory(auditCtx, inputs.HistoryRepo, models.History{MovieID: movie.ID, BatchJobID: jobIDPtr(inputs.JobID), Operation: models.HistoryOpOrganize, OriginalPath: filePath, Status: models.HistoryStatusSkipped, Metadata: organizeMetadata(inputs.OperationMode, result)})
+		auditApply(inputs, cfg, movie, filePath, result, applyErr)
 		outcome.Success = true
 		return outcome
 	}
@@ -1229,7 +1255,7 @@ func interpretApplyResult(
 		cfg.OnFileOrganized(filePath)
 	}
 	outcome.Success = true
-	auditOrganizeSuccess(inputs, movie, filePath, result, cfg)
+	auditApply(inputs, cfg, movie, filePath, result, applyErr)
 	return outcome
 }
 
@@ -1274,7 +1300,7 @@ func applyFile(
 	// is not guaranteed to run for every item. Release it at the item boundary
 	// as a final safety net; the downloader's reservation path remains the
 	// fast-path release for normal poster completion.
-	ownerLogicalKey := strings.ToLower(strings.TrimSpace(movie.ID))
+	ownerLogicalKey := strings.ToLower(strings.TrimSpace(prepared.cmd.DedupLogicalKey))
 	defer downloader.ReleaseDownloadOwnerClaim(inputs.Dedup, ownerLogicalKey, filePath)
 
 	// codex P2 (PR #241) recover-path close-out: a primed duplicate owner

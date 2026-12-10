@@ -30,7 +30,7 @@ type mockScraper struct {
 func (m *mockScraper) Search(_ context.Context, _ string) (*models.ScraperResult, error) {
 	m.callCount++
 	if m.errFirstCall && m.callCount == 1 {
-		return nil, errors.New("first call fails")
+		return nil, models.NewScraperNotFoundError(m.name, "first call not found")
 	}
 	return m.result, m.err
 }
@@ -170,7 +170,7 @@ func (f *testFixture) build() *Scraper {
 	if cfg.TranslationEnabled {
 		cfg.TranslationSettingsHash = f.cfg.Metadata.Translation.SettingsHash()
 	}
-	return New(f.registry, f.agg, database.NewActressRepository(f.db), f.movieRepo, f.httpClient, cfg, nil, nil)
+	return New(f.registry, f.agg, database.NewActressRepository(f.db), f.movieRepo, cfg, nil)
 }
 
 func TestScrape_EmptyMovieID(t *testing.T) {
@@ -568,7 +568,7 @@ func TestQuerySingle_ResolverRetriesOnError(t *testing.T) {
 }
 
 func TestQuerySingle_ResolverBothFail(t *testing.T) {
-	firstErr := errors.New("mapped query failed")
+	firstErr := models.NewScraperNotFoundError("fail", "mapped query failed")
 	ms := &mockQueryResolverScraper{
 		mockScraper:   &mockScraper{name: "fail", result: nil, err: firstErr},
 		matched:       true,

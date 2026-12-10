@@ -39,22 +39,7 @@ func CopyFileFsDestReplaced(fs afero.Fs, src, dst string) (destReplaced bool, er
 	return copyFileDataFsDestReplaced(fs, src, dst)
 }
 
-// MoveFileFs moves a file within the afero filesystem, falling back to copy-and-remove across devices.
-func MoveFileFs(fs afero.Fs, src, dst string) error {
-	_, err := MoveFileFsDestReplaced(fs, src, dst)
-	return err
-}
-
-// MoveFileFsDestReplaced is MoveFileFs extended with the same publish-bound
-// replacement signal as CopyFileFsDestReplaced (PR #249 codex P2). The
-// same-device leg probes one syscall ahead of the inline rename (a rename
-// publishes THE object src names — including a symlink object itself — so the
-// source identity rides the same no-follow probe, never a chased Stat); the
-// cross-device fallback inherits the staged publish's bound signal instead —
-// and on the fallback's ErrPublishCompleted leg (publish landed, source
-// cleanup refused) the bound signal rides ALONGSIDE the error, so callers
-// keying an audit crumb on it never lose the displacement evidence with the
-// partial publish.
+// MoveFileFsDestReplaced moves src to dst and reports whether an existing destination was replaced.
 func MoveFileFsDestReplaced(fs afero.Fs, src, dst string) (destReplaced bool, err error) {
 	if err := fs.MkdirAll(filepath.Dir(dst), config.DirPerm); err != nil {
 		return false, fmt.Errorf("failed to create destination directory: %w", err)
@@ -201,7 +186,7 @@ func copyFileDataFsDestReplaced(fs afero.Fs, src, dst string) (bool, error) {
 	// staged name is never published nor unbound-removed (#224). Publish keeps
 	// REPLACE semantics (authorized overwrite); no-clobber uses the separate
 	// NoReplace composites.
-	staged, handle, sErr := CreateExclusiveStagingFile(fs, dst, ".mvstg", noreplaceOrdinal.Add(1), stagingFileMode())
+	staged, handle, sErr := CreateExclusiveStagingFileModeBestEffort(fs, dst, ".mvstg", noreplaceOrdinal.Add(1), stagingFileMode())
 	if sErr != nil {
 		return false, fmt.Errorf("failed to create destination: %w", sErr)
 	}
@@ -232,11 +217,12 @@ func copyFileDataFsDestReplaced(fs afero.Fs, src, dst string) (bool, error) {
 			}
 			return pubErr
 		},
-		Staged:      staged,
-		Handle:      handle,
-		Dest:        dst,
-		Suffix:      ".mvstg",
-		NextOrdinal: nextNoReplaceOrdinal,
+		Staged:         staged,
+		Handle:         handle,
+		Dest:           dst,
+		Suffix:         ".mvstg",
+		NextOrdinal:    nextNoReplaceOrdinal,
+		ModeBestEffort: true,
 	}
 	if err := PublishStagedBound(p); err != nil {
 		// Same discard discipline as the no-replace composites: the old

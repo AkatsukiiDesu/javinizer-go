@@ -2,6 +2,7 @@ package aventertainment
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -13,7 +14,6 @@ import (
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/go-resty/resty/v2"
-	"github.com/javinizer/javinizer-go/internal/challengedetect"
 	"github.com/javinizer/javinizer-go/internal/httpclient"
 	"github.com/javinizer/javinizer-go/internal/logging"
 	"github.com/javinizer/javinizer-go/internal/models"
@@ -25,8 +25,9 @@ const defaultBaseURL = "https://www.aventertainments.com"
 
 var (
 	tokenSplitRegex  = regexp.MustCompile(`[^\w-]+`)
-	standardIDRegex  = regexp.MustCompile(`(?i)^([a-z]{2,12}[-_]\d{2,8}[a-z]?)$`)
-	compactIDRegex   = regexp.MustCompile(`(?i)^([a-z]{2,12}\d{2,8}[a-z]?)$`)
+	standardIDRegex  = regexp.MustCompile(`(?i)^([a-z0-9]*[a-z][a-z0-9]*[-_]\d{2,8}(?:[-_]?[a-z]{1,3})?)$`)
+	multiPartIDRegex = regexp.MustCompile(`(?i)^([a-z0-9]*[a-z][a-z0-9]*[-_][a-z0-9]{1,8}[-_]\d{2,8}(?:[-_]?[a-z]{1,3})?)$`)
+	compactIDRegex   = regexp.MustCompile(`(?i)^(\d{0,4}[a-z]{2,12}\d{2,8}[a-z]{0,3}|[a-z]\d{3,8})$`)
 	onePondoRegex    = regexp.MustCompile(`(?i)^1pon[_-](\d{6})[_-](\d{3})$`)
 	onePondoDateIDRe = regexp.MustCompile(`(?i)(?:^|[^0-9])(\d{6})[_-](\d{3})(?:[^0-9]|$)`)
 	caribRegex       = regexp.MustCompile(`(?i)^carib(?:bean)?[_-](\d{6})[_-](\d{3})$`)
@@ -37,46 +38,32 @@ var (
 
 // scraper implements the Aventertainment scraper.
 type scraper struct {
-	client        *resty.Client
-	enabled       bool
-	baseURL       string
-	language      string
-	scrapeBonus   bool
-	proxyOverride *models.ProxyConfig
-	downloadProxy *models.ProxyConfig
-	rateLimiter   *ratelimit.Limiter
-	settings      models.ScraperSettings // stores the full settings for Config() method
+	client      *resty.Client
+	enabled     bool
+	baseURL     string
+	language    string
+	scrapeBonus bool
+	rateLimiter *ratelimit.Limiter
+	settings    models.ScraperSettings
 }
 
-// newScraper creates a new Aventertainment scraper.
 func newScraper(settings *models.ScraperSettings, globalProxy *models.ProxyConfig, globalFlareSolverr models.FlareSolverrConfig) *scraper {
 	result := httpclient.InitScraperClient(settings, globalProxy, globalFlareSolverr,
-		httpclient.WithScraperHeaders(httpclient.CombineHeaders(
+		httpclient.WithHeaders(httpclient.CombineHeaders(
 			httpclient.StandardHTMLHeaders(),
 			httpclient.UserAgentHeader(settings.UserAgent),
 			map[string]string{"Accept-Language": "en-US,en;q=0.9,ja;q=0.8"},
 		)),
 	)
-	client := result.Client
-
-	base := strings.TrimSpace(settings.BaseURL)
-	if base == "" {
-		base = defaultBaseURL
-	}
-	base = strings.TrimRight(base, "/")
-
-	scrapeBonus := settings.ScrapeBonusScreens
 
 	s := &scraper{
-		client:        client,
-		enabled:       settings.Enabled,
-		baseURL:       base,
-		language:      scraperutil.NormalizeLanguage(settings.Language),
-		scrapeBonus:   scrapeBonus,
-		proxyOverride: settings.Proxy,
-		downloadProxy: settings.DownloadProxy,
-		rateLimiter:   ratelimit.NewLimiter(time.Duration(settings.RateLimit) * time.Millisecond),
-		settings:      *settings,
+		client:      result.Client,
+		enabled:     settings.Enabled,
+		baseURL:     scraperutil.ResolveBaseURL(settings.BaseURL, defaultBaseURL),
+		language:    scraperutil.NormalizeLanguage(settings.Language),
+		scrapeBonus: settings.ScrapeBonusScreens,
+		rateLimiter: ratelimit.NewLimiter(time.Duration(settings.RateLimit) * time.Millisecond),
+		settings:    *settings,
 	}
 
 	if result.ProxyEnabled && strings.TrimSpace(result.ProxyProfile.URL) != "" {
@@ -86,44 +73,25 @@ func newScraper(settings *models.ScraperSettings, globalProxy *models.ProxyConfi
 	return s
 }
 
-// Name returns scraper identifier.
 func (s *scraper) Name() string { return "aventertainment" }
 
-// IsEnabled returns whether scraper is enabled.
 func (s *scraper) IsEnabled() bool { return s.enabled }
 
-// Config returns the scraper's configuration
 func (s *scraper) Config() *models.ScraperSettings {
 	cloned := s.settings.Clone()
 	return &cloned
 }
 
-// Close cleans up resources held by the scraper
 func (s *scraper) Close() error {
 	return nil
 }
 
-// ResolveDownloadProxyForHost declares AVEntertainment-owned media hosts for downloader proxy routing.
 func (s *scraper) ResolveDownloadProxyForHost(host string) (*models.ProxyConfig, *models.ProxyConfig, bool) {
-	host = strings.ToLower(strings.TrimSpace(host))
-	if host == "" {
-		return nil, nil, false
-	}
-	if host == "aventertainments.com" || strings.HasSuffix(host, ".aventertainments.com") {
-		return s.settings.DownloadProxy, s.settings.Proxy, true
-	}
-	return nil, nil, false
+	return scraperutil.ResolveDownloadProxyForHost(host, &s.settings, "aventertainments.com")
 }
 
-// ResolveSearchQuery maps non-standard filename IDs to AVEntertainment-friendly
-// query formats.
 func (s *scraper) CanHandleURL(rawURL string) bool {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	return host == "aventertainments.com" || strings.HasSuffix(host, ".aventertainments.com")
+	return scraperutil.URLMatchesHost(rawURL, "aventertainments.com")
 }
 
 func (s *scraper) ExtractIDFromURL(urlStr string) (string, error) {
@@ -165,17 +133,8 @@ func (s *scraper) ScrapeURL(ctx context.Context, rawURL string) (*models.Scraper
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch AVEntertainment detail page: %w", err)
 	}
-	if status == 404 {
-		return nil, models.NewScraperNotFoundError("AVEntertainment", "page not found")
-	}
-	if status == 429 {
-		return nil, models.NewScraperStatusError("AVEntertainment", http.StatusTooManyRequests, "rate limited")
-	}
-	if status == 403 || status == 451 {
-		return nil, models.NewScraperStatusError("AVEntertainment", status, "access blocked")
-	}
-	if status != 200 {
-		return nil, models.NewScraperStatusError("AVEntertainment", status, fmt.Sprintf("AVEntertainment returned status code %d", status))
+	if err := scraperutil.CheckHTTPStatus("AVEntertainment", status); err != nil {
+		return nil, err
 	}
 
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(html))
@@ -204,16 +163,18 @@ func (s *scraper) ResolveSearchQuery(input string) (string, bool) {
 
 	// Flexible 1Pondo/Caribbean style date IDs embedded in filenames
 	// (examples: 050419_844-1pon-1080p, 021226_001-carib-720p).
-	if m := onePondoDateIDRe.FindStringSubmatch(norm); len(m) == 3 {
+	if idx := onePondoDateIDRe.FindStringSubmatchIndex(norm); len(idx) == 6 {
+		datePart := norm[idx[2]:idx[3]]
+		seqPart := norm[idx[4]:idx[5]]
 		if strings.Contains(norm, "carib") {
-			return "carib_" + m[1] + "_" + m[2], true
+			return "carib_" + datePart + "_" + seqPart, true
 		}
 		if strings.Contains(norm, "1pon") || strings.Contains(norm, "1pondo") {
-			return "1pon_" + m[1] + "_" + m[2], true
+			return "1pon_" + datePart + "_" + seqPart, true
 		}
-		// Default to 1Pondo for bare YYMMDD_NNN tokens so files like
-		// "050419_844.mp4" can still be resolved by AVEntertainment.
-		return "1pon_" + m[1] + "_" + m[2], true
+		if idx[2] == 0 {
+			return "1pon_" + datePart + "_" + seqPart, true
+		}
 	}
 
 	return "", false
@@ -222,6 +183,25 @@ func (s *scraper) ResolveSearchQuery(input string) (string, bool) {
 // GetURL resolves a detail page URL from movie ID.
 func (s *scraper) GetURL(ctx context.Context, id string) (string, error) {
 	return s.getURLCtx(ctx, id)
+}
+
+func classifyAVEProbeError(ctx context.Context, status int, err error) (abort bool, probeErr error) {
+	if err != nil {
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return true, err
+		}
+		if se, ok := models.AsScraperError(err); ok && (se.Kind == models.ScraperErrorKindBlocked || se.Kind == models.ScraperErrorKindRateLimited) {
+			return true, err
+		}
+		return false, err
+	}
+	if status == http.StatusForbidden || status == http.StatusUnavailableForLegalReasons || status == http.StatusTooManyRequests {
+		return true, scraperutil.CheckHTTPStatus("AVEntertainment", status)
+	}
+	if status != http.StatusOK && status != http.StatusNotFound {
+		return false, scraperutil.CheckHTTPStatus("AVEntertainment", status)
+	}
+	return false, nil
 }
 
 func (s *scraper) getURLCtx(ctx context.Context, id string) (string, error) {
@@ -240,12 +220,25 @@ func (s *scraper) getURLCtx(ctx context.Context, id string) (string, error) {
 
 	candidateSet := map[string]struct{}{}
 	candidateOrder := make([]string, 0, 8)
+	hadOK := false
+	var lastErr error
 	for _, endpoint := range searchEndpoints {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
 		searchURL := s.applyLanguage(s.baseURL + endpoint)
 		html, status, err := s.fetchPageCtx(ctx, searchURL)
-		if err != nil || status != 200 {
+		if err != nil || status != http.StatusOK {
+			abort, probeErr := classifyAVEProbeError(ctx, status, err)
+			if abort {
+				return "", probeErr
+			}
+			if probeErr != nil {
+				lastErr = probeErr
+			}
 			continue
 		}
+		hadOK = true
 		links := extractDetailLinks(html, s.baseURL)
 		for _, link := range links {
 			if _, exists := candidateSet[link]; exists {
@@ -257,33 +250,56 @@ func (s *scraper) getURLCtx(ctx context.Context, id string) (string, error) {
 	}
 
 	if len(candidateOrder) == 0 {
+		if !hadOK && lastErr != nil {
+			return "", lastErr
+		}
 		return "", models.NewScraperNotFoundError("AVEntertainment", fmt.Sprintf("movie %s not found on AVEntertainment", id))
 	}
 
-	target := normalizeComparableID(id)
-	maxInspect := len(candidateOrder)
-	if maxInspect > 12 {
-		maxInspect = 12
+	// Compare in extractID's spelling so 1pon_020326_001 meets 1PON-020326-001.
+	want := extractID(id)
+	if want == "" {
+		want = id
 	}
+	picker := scraperutil.NewMovieIDPicker(want)
+	maxInspect := min(len(candidateOrder), 12)
 
+	inspectedOK := false
+	var inspectErr error
 	for i := 0; i < maxInspect; i++ {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
 		candidate := candidateOrder[i]
 		html, status, err := s.fetchPageCtx(ctx, candidate)
-		if err != nil || status != 200 {
+		if err != nil || status != http.StatusOK {
+			abort, probeErr := classifyAVEProbeError(ctx, status, err)
+			if abort {
+				return "", probeErr
+			}
+			if probeErr != nil {
+				inspectErr = probeErr
+			}
 			continue
 		}
+		inspectedOK = true
 		candidateID := extractCandidateID(html)
 		if candidateID == "" {
 			candidateID = extractID(candidate)
 		}
-		candidateNorm := normalizeComparableID(candidateID)
-		if candidateNorm != "" && (candidateNorm == target || strings.HasSuffix(candidateNorm, target) || strings.HasSuffix(target, candidateNorm)) {
+		if scraperutil.MatchMovieID(candidateID, want) == scraperutil.MovieIDExact {
 			return s.applyLanguage(candidate), nil
 		}
+		picker.Offer(candidate, candidateID)
 	}
 
-	// Fallback: choose first candidate if exact ID wasn't parsed.
-	return s.applyLanguage(candidateOrder[0]), nil
+	if found, ok := picker.Pick(); ok {
+		return s.applyLanguage(found), nil
+	}
+	if !inspectedOK && inspectErr != nil {
+		return "", inspectErr
+	}
+	return "", models.NewScraperNotFoundError("AVEntertainment", fmt.Sprintf("movie %s not found on AVEntertainment", id))
 }
 
 // Search scrapes metadata for an ID.
@@ -857,33 +873,34 @@ func (s *scraper) applyLanguage(rawURL string) string {
 }
 
 func (s *scraper) fetchPageCtx(ctx context.Context, targetURL string) (string, int, error) {
-	if err := s.rateLimiter.Wait(ctx); err != nil {
-		return "", 0, err
-	}
-
-	resp, err := s.client.R().SetContext(ctx).Get(targetURL)
-	if err != nil {
-		return "", 0, err
-	}
-	html := resp.String()
-	if resp.StatusCode() == 200 && challengedetect.IsCloudflareChallengePage(html) {
-		return "", resp.StatusCode(), models.NewScraperChallengeError(
-			"AVEntertainment",
-			"AVEntertainment returned a Cloudflare challenge page (request blocked; adjust proxy/IP)",
-		)
-	}
-	return html, resp.StatusCode(), nil
+	return scraperutil.FetchHTML(ctx, s.rateLimiter, s.client, targetURL, "AVEntertainment", true)
 }
 
-func normalizeComparableID(v string) string {
-	v = scraperutil.NormalizeID(v)
-	for _, prefix := range []string{"dl", "st"} {
-		if strings.HasPrefix(v, prefix) {
-			v = strings.TrimPrefix(v, prefix)
-			break
+func matchIDToken(token string) string {
+	if m := onePondoRegex.FindStringSubmatch(token); len(m) == 3 {
+		return strings.ToUpper("1pon-" + m[1] + "-" + m[2])
+	}
+	if m := caribRegex.FindStringSubmatch(token); len(m) == 3 {
+		return strings.ToUpper("carib-" + m[1] + "-" + m[2])
+	}
+	if m := standardIDRegex.FindStringSubmatch(token); len(m) > 1 {
+		return strings.ToUpper(strings.ReplaceAll(m[1], "_", "-"))
+	}
+	if m := multiPartIDRegex.FindStringSubmatch(token); len(m) > 1 {
+		return strings.ToUpper(strings.ReplaceAll(m[1], "_", "-"))
+	}
+	if m := compactIDRegex.FindStringSubmatch(token); len(m) > 1 {
+		return strings.ToUpper(m[1])
+	}
+	if m := onePondoDateIDRe.FindStringSubmatch(token); len(m) == 3 {
+		if strings.Contains(token, "carib") {
+			return strings.ToUpper("carib-" + m[1] + "-" + m[2])
+		}
+		if strings.Contains(token, "1pon") {
+			return strings.ToUpper("1pon-" + m[1] + "-" + m[2])
 		}
 	}
-	return v
+	return ""
 }
 
 func extractID(v string) string {
@@ -894,10 +911,10 @@ func extractID(v string) string {
 		if token == "" {
 			return ""
 		}
-		for _, prefix := range []string{"dl", "st"} {
+		for _, prefix := range []string{"dl-", "dl_", "st-", "st_"} {
 			if strings.HasPrefix(token, prefix) {
 				tail := strings.Trim(token[len(prefix):], "_-")
-				if tail != "" {
+				if matchIDToken(tail) != "" {
 					token = tail
 				}
 				break
@@ -906,19 +923,9 @@ func extractID(v string) string {
 		return token
 	}
 
-	raw := normalizeToken(v)
-	if raw != "" {
-		if m := onePondoRegex.FindStringSubmatch(raw); len(m) == 3 {
-			return strings.ToUpper("1pon-" + m[1] + "-" + m[2])
-		}
-		if m := caribRegex.FindStringSubmatch(raw); len(m) == 3 {
-			return strings.ToUpper("carib-" + m[1] + "-" + m[2])
-		}
-		if m := standardIDRegex.FindStringSubmatch(raw); len(m) > 1 {
-			return strings.ToUpper(strings.ReplaceAll(m[1], "_", "-"))
-		}
-		if m := compactIDRegex.FindStringSubmatch(raw); len(m) > 1 {
-			return strings.ToUpper(m[1])
+	if raw := normalizeToken(v); raw != "" {
+		if id := matchIDToken(raw); id != "" {
+			return id
 		}
 	}
 
@@ -927,17 +934,8 @@ func extractID(v string) string {
 		if token == "" {
 			continue
 		}
-		if m := onePondoRegex.FindStringSubmatch(token); len(m) == 3 {
-			return strings.ToUpper("1pon-" + m[1] + "-" + m[2])
-		}
-		if m := caribRegex.FindStringSubmatch(token); len(m) == 3 {
-			return strings.ToUpper("carib-" + m[1] + "-" + m[2])
-		}
-		if m := standardIDRegex.FindStringSubmatch(token); len(m) > 1 {
-			return strings.ToUpper(strings.ReplaceAll(m[1], "_", "-"))
-		}
-		if m := compactIDRegex.FindStringSubmatch(token); len(m) > 1 {
-			return strings.ToUpper(m[1])
+		if id := matchIDToken(token); id != "" {
+			return id
 		}
 	}
 	return ""

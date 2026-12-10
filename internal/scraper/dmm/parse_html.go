@@ -12,12 +12,13 @@ import (
 	"github.com/javinizer/javinizer-go/internal/imageutil"
 	"github.com/javinizer/javinizer-go/internal/logging"
 	"github.com/javinizer/javinizer-go/internal/models"
+	"github.com/javinizer/javinizer-go/internal/remasterid"
 	"github.com/javinizer/javinizer-go/internal/scraperutil"
 )
 
 var (
 	dateRegex      = regexp.MustCompile(`\d{4}/\d{2}/\d{2}`)
-	runtimeRegex   = regexp.MustCompile(`(\d{2,3})\s?(?:minutes|分)`)
+	runtimeRegex   = regexp.MustCompile(`(\d+)\s?(?:minutes|分)`)
 	seriesRegex    = regexp.MustCompile(`<a href="(?:/digital/videoa/|(?:/en)?/mono/dvd/)-/list/=/article=series/id=\d*/"[^>]*?>(.*)</a></td>`)
 	ratingRegex    = regexp.MustCompile(`<strong>(.*)\s?(?:points|点)</strong>`)
 	votesRegex     = regexp.MustCompile(`<p class="d-review__evaluates">.*?<strong>(\d+)</strong>`)
@@ -79,7 +80,7 @@ func (s *scraper) parseHTMLWithOptions(ctx context.Context, doc *goquery.Documen
 func (s *scraper) extractIdentifiers(result *models.ScraperResult, doc *goquery.Document, sourceURL string, verbatim bool) {
 	if cid := extractContentIDFromURL(sourceURL); cid != "" {
 		if verbatim {
-			cid = stripRentalSuffixMarkerAware(cid)
+			cid = remasterid.StripRentalSuffix(cid)
 			cid = strings.ToLower(strings.ReplaceAll(cid, "-", ""))
 			result.ContentID = cid
 			result.ID = normalizeID(cid)
@@ -89,7 +90,7 @@ func (s *scraper) extractIdentifiers(result *models.ScraperResult, doc *goquery.
 					// to DV-818AI), so the CID-derived spelling would sort the title
 					// under the wrong release; only the page 品番 may publish the identity.
 					result.ID = ""
-				} else if series == t28Series {
+				} else if series == remasterid.T28Series {
 					result.ID = t28CidDisplayID(cid)
 				} else if strings.HasSuffix(result.ID, "HD") {
 					result.ID = result.ID[:len(result.ID)-2] + "H"
@@ -239,9 +240,24 @@ func (s *scraper) extractMediaFields(ctx context.Context, result *models.Scraper
 		result.CoverURL = s.extractCoverURL(doc, isNewSite, result.ContentID)
 	}
 
+	// www search only lists the DVD release of dual-release titles, whose
+	// package images are much smaller than the digital ones.
+	if !isNewSite && strings.Contains(result.CoverURL, "/mono/movie/") {
+		// The page's own cid keeps the channel prefix that ContentID may have
+		// lost to prefix cleaning (1star00835 -> star00835).
+		pageCID := result.ContentID
+		if m := dmmCIDRegex.FindStringSubmatch(sourceURL); len(m) > 1 {
+			pageCID = m[1]
+		}
+		if digitalCover := s.findDigitalCoverURL(ctx, result.ID, pageCID); digitalCover != "" {
+			result.CoverURL = digitalCover
+		}
+	}
+
 	// PosterURL
 	if result.CoverURL != "" {
-		posterURL, shouldCrop := imageutil.GetOptimalPosterURL(result.CoverURL, s.client.GetClient())
+		// The poster probe fetches artwork, so it follows download_proxy.
+		posterURL, shouldCrop := imageutil.GetOptimalPosterURL(result.CoverURL, s.imageClient(s.mediaClient).GetClient())
 		result.ShouldCropPoster = shouldCrop
 		if shouldCrop {
 			result.PosterURL = result.CoverURL

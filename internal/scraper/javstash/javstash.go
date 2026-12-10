@@ -103,8 +103,8 @@ func newScraper(settings *models.ScraperSettings, globalProxy *models.ProxyConfi
 	baseURL = strings.TrimSuffix(baseURL, "/")
 
 	result := httpclient.InitScraperClient(settings, globalProxy, globalFlareSolverr,
-		httpclient.WithScraperHeaders(httpclient.JSONAPIHeaders()),
-		httpclient.WithScraperHeaders(httpclient.UserAgentHeader(settings.UserAgent)),
+		httpclient.WithHeaders(httpclient.JSONAPIHeaders()),
+		httpclient.WithHeaders(httpclient.UserAgentHeader(settings.UserAgent)),
 	)
 	client := result.Client
 
@@ -145,12 +145,7 @@ func (s *scraper) Close() error {
 }
 
 func (s *scraper) CanHandleURL(rawURL string) bool {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	return host == "javstash.org" || strings.HasSuffix(host, ".javstash.org")
+	return scraperutil.URLMatchesHost(rawURL, "javstash.org")
 }
 
 func (s *scraper) ExtractIDFromURL(urlStr string) (string, error) {
@@ -220,6 +215,7 @@ func (s *scraper) Search(ctx context.Context, id string) (*models.ScraperResult,
 	}
 
 	resp, err := s.client.R().
+		SetContext(ctx).
 		SetHeader("Content-Type", "application/json").
 		SetHeader("ApiKey", s.apiKey).
 		SetBody(req).
@@ -230,7 +226,7 @@ func (s *scraper) Search(ctx context.Context, id string) (*models.ScraperResult,
 	}
 
 	if resp.StatusCode() == http.StatusUnauthorized {
-		return nil, models.NewScraperNotFoundError("JAVStash", "invalid API key")
+		return nil, models.NewScraperStatusError("JAVStash", http.StatusUnauthorized, "invalid API key")
 	}
 
 	if resp.StatusCode() != http.StatusOK {
@@ -245,7 +241,7 @@ func (s *scraper) Search(ctx context.Context, id string) (*models.ScraperResult,
 
 	if len(graphQLResp.Errors) > 0 {
 		if strings.Contains(graphQLResp.Errors[0].Message, "Not authorized") {
-			return nil, models.NewScraperNotFoundError("JAVStash", "API key required for search")
+			return nil, models.NewScraperStatusError("JAVStash", http.StatusUnauthorized, "API key not authorized for search")
 		}
 		return nil, fmt.Errorf("javstash: GraphQL error: %s", graphQLResp.Errors[0].Message)
 	}
@@ -254,7 +250,25 @@ func (s *scraper) Search(ctx context.Context, id string) (*models.ScraperResult,
 		return nil, models.NewScraperNotFoundError("JAVStash", fmt.Sprintf("no results for %s", id))
 	}
 
-	return s.parseScene(&graphQLResp.Data.SearchScene[0], searchTerm)
+	matched := selectMatchingScene(graphQLResp.Data.SearchScene, searchTerm)
+	if matched == nil {
+		return nil, models.NewScraperNotFoundError("JAVStash", fmt.Sprintf("no matching results for %s", id))
+	}
+
+	return s.parseScene(matched, searchTerm)
+}
+
+func selectMatchingScene(scenes []scene, searchTerm string) *scene {
+	var best *scene
+	bestGrade := scraperutil.MovieIDUnknown
+	for i := range scenes {
+		grade := scraperutil.MatchMovieID(scenes[i].Code, searchTerm)
+		if grade >= scraperutil.MovieIDPrefixMissing && grade > bestGrade {
+			bestGrade = grade
+			best = &scenes[i]
+		}
+	}
+	return best
 }
 
 func (s *scraper) parseScene(scene *scene, searchID string) (*models.ScraperResult, error) {

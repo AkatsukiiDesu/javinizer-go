@@ -67,6 +67,9 @@ func resolveScraperOverridesForDiff(cfg, defaults *Config, scraperDefaults map[s
 		seeded.Scrapers.Overrides = make(map[string]*models.ScraperSettings, len(diffCfg.Scrapers.Overrides))
 	}
 	for name, override := range diffCfg.Scrapers.Overrides {
+		if override == nil {
+			continue
+		}
 		def, ok := scraperDefaults[name]
 		if !ok {
 			continue
@@ -125,6 +128,10 @@ func diffMappings(actual, defaults, out *yaml.Node, path string) {
 			continue
 		}
 		if valNode.Kind == yaml.MappingNode && defVal.Kind == yaml.MappingNode {
+			if isSourceAuthoritativeFreeFormMap(childPath) {
+				appendKV(out, keyNode, valNode)
+				continue
+			}
 			if len(valNode.Content) == 0 {
 				continue
 			}
@@ -381,6 +388,8 @@ func buildScraperSettingsSchemaWith(marshal yamlMarshalFunc, parse yamlParseFunc
 		ScrapeBonusScreens:     true,
 		APIKey:                 "xx",
 		RespectRetryAfter:      boolPtr(true),
+		FallbackOnly:           true,
+		ActressThumbFromDB:     true,
 	}
 	data, err := marshal(&s)
 	if err != nil {

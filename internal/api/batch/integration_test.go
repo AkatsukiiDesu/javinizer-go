@@ -11,7 +11,6 @@ import (
 	"github.com/javinizer/javinizer-go/internal/api/core"
 	"github.com/javinizer/javinizer-go/internal/operationmode"
 	"github.com/javinizer/javinizer-go/internal/websocket"
-	"github.com/javinizer/javinizer-go/internal/worker"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -198,17 +197,15 @@ func TestResolveOrganizeApplyConfig_WiresProgressHooks(t *testing.T) {
 	// resolver runs with a nil-deps runtime + a stub job + a real factory whose
 	// NewApplyConfig only assembles the struct.
 	rt := core.NewAPIRuntime(nil) // nil deps: in-place path never dereferences deps during resolution
-	factory := worker.NewBatchJobFactory(nil, nil, nil, nil, worker.BatchJobConfig{}, nil)
 	job := &stubControlledJob{}
 
-	applyOpts, err := resolveOrganizeApplyConfig(core.NewSnapshotForTesting(rt, core.APIConfig{}), factory, job, contracts.OrganizeRequest{
+	applyOpts, err := resolveOrganizeApplyConfig(core.NewSnapshotForTesting(rt, core.APIConfig{}), job, contracts.OrganizeRequest{
 		Destination:   "", // in-place needs no destination
 		OperationMode: string(operationmode.OperationModeInPlace),
 	})
 	require.NoError(t, err)
 	assert.NotNil(t, applyOpts.OnFileProgress, "OnFileProgress must be wired so the bar advances per file")
 	assert.NotNil(t, applyOpts.OnPhaseComplete, "OnPhaseComplete must be wired for the terminal 100% signal")
-	assert.NotNil(t, applyOpts.PostApplyFunc, "PostApplyFunc must be wired for per-file event emission")
 
 	// Invoking the hooks must not panic with the nil-hub runtime (broadcastProgress
 	// no-ops on a nil hub) — proves the wired closures are well-formed end-to-end.
@@ -223,14 +220,12 @@ func TestResolveUpdateApplyConfig_WiresProgressHooks(t *testing.T) {
 	// BOTH OnFileProgress and OnPhaseComplete. The update path has no
 	// destination/dir-access checks, so it runs cleanly with a nil-deps runtime.
 	rt := core.NewAPIRuntime(nil)
-	factory := worker.NewBatchJobFactory(nil, nil, nil, nil, worker.BatchJobConfig{}, nil)
 	job := &stubControlledJob{}
 
-	applyOpts, err := resolveUpdateApplyConfig(core.NewSnapshotForTesting(rt, core.APIConfig{}), factory, job, contracts.UpdateRequest{})
+	applyOpts, err := resolveUpdateApplyConfig(core.NewSnapshotForTesting(rt, core.APIConfig{}), job, contracts.UpdateRequest{})
 	require.NoError(t, err)
 	assert.NotNil(t, applyOpts.OnFileProgress, "OnFileProgress must be wired on the update path too")
 	assert.NotNil(t, applyOpts.OnPhaseComplete, "OnPhaseComplete must be wired on the update path too")
-	assert.NotNil(t, applyOpts.PostApplyFunc, "PostApplyFunc must be wired for per-file event emission")
 
 	assert.NotPanics(t, func() {
 		applyOpts.OnFileProgress(1, 1)
@@ -295,8 +290,7 @@ func TestResolveOrganizeApplyConfig_OnFileProgressBroadcastsToHub(t *testing.T) 
 	writePumpDone, err = registerClientOnHub(hub, serverConn, clientConn)
 	require.NoError(t, err)
 
-	factory := worker.NewBatchJobFactory(nil, nil, nil, nil, worker.BatchJobConfig{}, nil)
-	applyOpts, err := resolveOrganizeApplyConfig(core.NewSnapshotForTesting(rt, core.APIConfig{}), factory, &stubControlledJob{}, contracts.OrganizeRequest{
+	applyOpts, err := resolveOrganizeApplyConfig(core.NewSnapshotForTesting(rt, core.APIConfig{}), &stubControlledJob{}, contracts.OrganizeRequest{
 		OperationMode: string(operationmode.OperationModeInPlace),
 	})
 	require.NoError(t, err)
@@ -350,8 +344,7 @@ func TestResolveUpdateApplyConfig_OnFileProgressBroadcastsToHub(t *testing.T) {
 	writePumpDone, err = registerClientOnHub(hub, serverConn, clientConn)
 	require.NoError(t, err)
 
-	factory := worker.NewBatchJobFactory(nil, nil, nil, nil, worker.BatchJobConfig{}, nil)
-	applyOpts, err := resolveUpdateApplyConfig(core.NewSnapshotForTesting(rt, core.APIConfig{}), factory, &stubControlledJob{}, contracts.UpdateRequest{})
+	applyOpts, err := resolveUpdateApplyConfig(core.NewSnapshotForTesting(rt, core.APIConfig{}), &stubControlledJob{}, contracts.UpdateRequest{})
 	require.NoError(t, err)
 	require.NotNil(t, applyOpts.OnFileProgress, "OnFileProgress must be wired on the update path")
 

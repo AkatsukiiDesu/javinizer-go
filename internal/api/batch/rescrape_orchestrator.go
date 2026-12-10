@@ -20,7 +20,6 @@ import (
 type RescrapeOrchestrator struct {
 	jobStore  worker.JobStoreInterface
 	wfFactory WorkflowFactory
-	factory   worker.BatchJobFactoryInterface
 	persist   JobPersistencer
 	broadcast ProgressBroadcaster
 	serverCtx context.Context
@@ -30,7 +29,6 @@ type RescrapeOrchestrator struct {
 type RescrapeDeps struct {
 	JobStore  worker.JobStoreInterface
 	WfFactory WorkflowFactory
-	Factory   worker.BatchJobFactoryInterface
 	Persist   JobPersistencer
 	Broadcast ProgressBroadcaster
 	ServerCtx context.Context
@@ -41,7 +39,6 @@ func NewRescrapeOrchestrator(deps RescrapeDeps) *RescrapeOrchestrator {
 	return &RescrapeOrchestrator{
 		jobStore:  deps.JobStore,
 		wfFactory: deps.WfFactory,
-		factory:   deps.Factory,
 		persist:   deps.Persist,
 		broadcast: deps.Broadcast,
 		serverCtx: deps.ServerCtx,
@@ -93,6 +90,7 @@ func (o *RescrapeOrchestrator) Rescrape(ctx context.Context, jobID, movieID, fil
 
 	// Per DEEP-6: set WF on the job's deps before calling Rescrape.
 	job.SetWorkflow(wf)
+	syncJobBatchCfg(job, o.wfFactory)
 
 	// propagate the client's merge strategy
 	// (preset/scalar_strategy/array_strategy) into the rescrape command instead
@@ -103,15 +101,15 @@ func (o *RescrapeOrchestrator) Rescrape(ctx context.Context, jobID, movieID, fil
 	if mergeErr != nil {
 		return nil, fmt.Errorf("invalid merge options: %w", mergeErr)
 	}
-	cmd := o.factory.NewRescrapeCmd(
-		movieID,
-		filePath,
-		req.ManualSearchInput,
-		req.SelectedScrapers,
-		req.Force,
-		mergeOpts,
-	)
-	cmd.MergeEnabled = mergeEnabled
+	cmd := worker.RescrapeCmd{
+		MovieID:           movieID,
+		FilePath:          filePath,
+		ManualSearchInput: req.ManualSearchInput,
+		SelectedScrapers:  req.SelectedScrapers,
+		Force:             req.Force,
+		Merge:             mergeOpts,
+		MergeEnabled:      mergeEnabled,
+	}
 	result, err := job.Rescrape(ctx, cmd)
 	if err != nil {
 		return nil, err
@@ -147,6 +145,7 @@ func (o *RescrapeOrchestrator) BulkRescrape(ctx context.Context, jobID string, m
 	}
 
 	job.SetWorkflow(wf)
+	syncJobBatchCfg(job, o.wfFactory)
 
 	logging.Infof("Bulk rescrape request for job %s: %d movies, scrapers=%v, force=%v",
 		jobID, len(movieIDs), req.SelectedScrapers, req.Force)
@@ -189,7 +188,7 @@ func (o *RescrapeOrchestrator) BulkRescrape(ctx context.Context, jobID string, m
 		}
 	}
 
-	results, recoveryHandles := bulkRescrapePool(workCtx, job, movieIDs, req, o.factory, progressFn)
+	results, recoveryHandles := bulkRescrapePool(workCtx, job, movieIDs, req, progressFn)
 
 	if err := o.persist.PersistJobByID(jobID); err != nil {
 		// codex cloud P1: same propagation for bulk — false-success hides an
@@ -234,6 +233,16 @@ type apiWorkflowFactory struct {
 
 func (f *apiWorkflowFactory) GetBatchWorkflow(jobID string) (workflow.WorkflowInterface, error) {
 	return f.snap.BatchWorkflow(jobID)
+}
+
+func (f *apiWorkflowFactory) WorkerBatchConfig() worker.BatchJobConfig {
+	return f.snap.WorkerBatchConfig()
+}
+
+func syncJobBatchCfg(job worker.BatchJobInterface, wfFactory WorkflowFactory) {
+	if provider, ok := wfFactory.(interface{ WorkerBatchConfig() worker.BatchJobConfig }); ok {
+		job.SetBatchCfg(provider.WorkerBatchConfig())
+	}
 }
 
 // runtimeStateBroadcaster adapts *core.RuntimeState to ProgressBroadcaster.

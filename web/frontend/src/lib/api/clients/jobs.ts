@@ -38,8 +38,10 @@ import type {
 	ExistingNFOResponse,
 	ActressNameOverrideResponse,
 	SaveActressNameOverrideRequest,
+	UpdateJobProfileResponse,
 } from '../types';
 import { BaseClient, type RequestOptions } from './common';
+import { isDesktopApp } from '$lib/utils/desktop';
 
 // JobClient handles batch job lifecycle: scrape, organize, update, rescrape, revert.
 export class JobClient extends BaseClient {
@@ -69,6 +71,19 @@ export class JobClient extends BaseClient {
 
 	async listBatchJobs(): Promise<{ jobs: BatchJobResponse[] }> {
 		return this.request<{ jobs: BatchJobResponse[] }>('/api/v1/batch');
+	}
+
+	async updateBatchJobProfile(
+		jobId: string,
+		profileId: string | null,
+	): Promise<UpdateJobProfileResponse> {
+		return this.request<UpdateJobProfileResponse>(
+			`/api/v1/batch/${encodeURIComponent(jobId)}/profile`,
+			{
+				method: 'PATCH',
+				body: JSON.stringify({ profile_id: profileId ?? '' }),
+			},
+		);
 	}
 
 	async updateBatchMovie(
@@ -251,6 +266,12 @@ export class FileClient extends BaseClient {
 		});
 	}
 
+	getThumbnailURL(path: string, size: number, modTime?: string): string {
+		let url = `${this.baseURL}/api/v1/browse/thumbnail?path=${encodeURIComponent(path)}&size=${size}`;
+		if (modTime) url += `&v=${encodeURIComponent(modTime)}`;
+		return isDesktopApp() ? BaseClient.appendSessionParam(url) : url;
+	}
+
 	async autocompletePath(request: PathAutocompleteRequest): Promise<PathAutocompleteResponse> {
 		return this.request<PathAutocompleteResponse>('/api/v1/browse/autocomplete', {
 			method: 'POST',
@@ -286,12 +307,14 @@ export class ScraperClient extends BaseClient {
 		});
 	}
 
-	async getAvailableScrapers(): Promise<AvailableScrapersResponse> {
-		return this.request<AvailableScrapersResponse>('/api/v1/scrapers');
+	async getAvailableScrapers(profileId?: string | null): Promise<AvailableScrapersResponse> {
+		const trimmed = profileId?.trim();
+		const query = trimmed ? `?${new URLSearchParams({ profile_id: trimmed })}` : '';
+		return this.request<AvailableScrapersResponse>(`/api/v1/scrapers${query}`);
 	}
 
-	async getScrapers(): Promise<Scraper[]> {
-		const response = await this.getAvailableScrapers();
+	async getScrapers(profileId?: string | null): Promise<Scraper[]> {
+		const response = await this.getAvailableScrapers(profileId);
 		return response.scrapers.map((s) => ({
 			name: s.name,
 			display_title: s.display_title,

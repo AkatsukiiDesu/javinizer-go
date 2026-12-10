@@ -5,6 +5,93 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.8.0] - 2026-12-10
+
+### Added
+
+- Add Finder-style file browser views, folder selection, video thumbnail support, and a compact operation plan in the Web UI (#802).
+
+### Fixed
+
+- Start the browse operation plan from the active profile and persist it across sessions (#803).
+- Update every part of a multi-part movie when rescraping, propagating merged credits/render generation and preserving each sibling's original filename (#817).
+- Extract catalog IDs accurately from leading release-site prefixes, bare and studio-prefixed date IDs, digit-bearing labels, and S-numbered IDs while anchoring explicit multipart markers with release tags and bracketed IDs (#814).
+- Stop DMM, JavDB, JavLibrary, R18.dev, AVEntertainment, and DLgetchu from returning unrelated titles on search misses, while preserving digit-bearing, single-letter, studio-date, and ST/DL AVEntertainment IDs (#816, #821).
+- Accept FC2 IDs without `PPV`, scale LibreDMM 5-star ratings to the 10-point NFO scale, and report JAVStash rejected API keys as blocked instead of not found (#818).
+- Ignore votes-only ratings during aggregation when another source provides a score, and omit score-less votes when no source has a score (#812).
+- Always fetch pasted source URLs instead of returning stale cached rows (#811).
+- Apply `scrapers.timeout_seconds` uniformly to every scraper, stop retrying timed-out scraper requests, and preserve finished scrapers' results when another scraper hits the request timeout (#808, #809, #813).
+- Let the per-scraper circuit breaker recover non-resolver scrapers after cooldown and trip dead hosts whose content IDs resolve offline (#819).
+- Propagate scrape cancellation and deadlines into FlareSolverr solves and send a failed solve once instead of retrying three times (#810).
+- Explain failed scrapes when enabled scrapers only provide artwork (#807).
+
+### Changed
+
+- Consolidate internal worker/resultstore, apply-audit, profile effective-config, httpclient, r18dev, poster staging, `fsutil`, API request, and frontend review-state seams (#794–#800, #805, #806).
+- Close remaining Go coverage gaps and run the rate-limit cooldown stagger test on `synctest`'s fake clock (#801, #804).
+
+## [v1.7.0] - 2026-12-07
+
+### Added
+
+- Add multi-profile support for the Web UI and CLI with sparse overrides, profile import/export, and per-job profile tracking (#741).
+- Support scraping multiple IDs and input files in a single `javinizer scrape` invocation (#738).
+- Fetch higher-resolution covers from digital DMM, XCity, and AV-Channel, and add configurable image width, height, size, and JPEG quality caps (#740).
+- Hide replacement `.dlbak` backups and temporary staging files across Linux, macOS, and Windows using `.jvz.` / leading-dot prefixes and `FILE_ATTRIBUTE_HIDDEN`, while clearing hidden attributes on published or restored user files (#792).
+- Allow configuring trusted private CIDRs for proxy tests (#737).
+- Add a GitHub repository link to the Web UI navigation (#734).
+
+### Fixed
+
+- Guard denied and quota-exhausted `localStorage` in Paraglide locale resolution with an in-memory fallback and no-reload layout remount, and rename Windows config lock files aside before unlinking to avoid NTFS `DELETE_PENDING` contention (#793).
+- Fix timestamped `.dlbak` poster backup recovery, preserve manual poster crops and merged rescrapes across DB-backed apply, enforce proxy pinning with header size limits and 1xx handling, and support CIDR ranges in trusted proxy cookie checks (#791).
+- Resolve security, concurrency, deadlock, persistence, parser, NFO, scraper, frontend, CLI, TUI, and desktop bugs across the full audit sweep (#780–#790).
+- Write CLI startup errors to `crash.log` and route Gin and stdlib logs through logrus (#779).
+- Harden poster fetches, cover fallback, rate-limit cooldowns, 429 aborts, context cancellation, download retries, and file logging (#775–#778).
+- Stop JavBus, Jav321, and TokyoHot from matching unrelated titles (#744).
+- Show faulty scrapers and cache collision preview digests in Review (#750).
+- Accept DMM zero-padding variants on forced refresh and keep movies when a single credit identity is ambiguous (#745, #748).
+- Avoid false positives on normal Cloudflare pages in challenge detection (#747).
+- Tolerate refused `chmod` on media staging and restaging (#736).
+- Eliminate frontend E2E timeouts, Windows test flakes, and Windows contract merge verifier base drift (#765, #773).
+
+### Changed
+
+- Cut DMM and MGStage scraping time per title (#742).
+- Refactor frontend stores, API handlers, repositories, worker/resultstore adapters, TUI coordinator, NFO/translation/scraper/remaster-ID modules, CLI bootstrap, and `fsutil` primitives into deeper, unified seams (#753–#772, #774).
+- Tier and shard CI workflows and add coverage tests to reach 100% statement coverage on covered suites (#735, #749, #751, #752).
+
+## [v1.6.7] - 2026-11-29
+
+### Added
+
+- Filter browse entries by file or folder type (#679).
+- Add transactional actress credit CLI (#596).
+- Add reversible actress candidate dismissal (#585).
+
+### Fixed
+
+- Migrate the LibreDMM scraper to its v1 JSON API (`GET /api/v1/movies/<ID>`), supporting nested movie metadata, `works` disambiguation, `Retry-After` polling, RFC 7807 error responses, and HTML shell rejection (#733).
+- Reuse duplicate new genres during movie saves so colliding genre replacements no longer fail SQLite unique constraints (#693).
+- Stop Undo empty-directory cleanup before probing Windows drive roots and recognize already reverted movie operations (#696, #728).
+- Pin patched WebSocket dependencies (`github.com/gobwas/ws` v1.5.0 and `github.com/gorilla/websocket`) (#724).
+- Reject blank cached DMM content IDs (#691).
+- Classify JavDB country restriction pages as blocked (#678).
+- Reject canceled incomplete Google translation batches (#640).
+- Pin poster manager caches to reload epochs and serialize factory builds with reload publication (#637, #638).
+- Preserve Unicode fallback titles and distinct actress name tuples containing delimiters in NFO handling (#563, #593).
+- Keep the staging proof when a rename changes identity and index file results after stable identity normalization (#567, #583).
+- Suspend destination review during organizing (#584).
+- Release owned busy markers under Windows sharing denial (#573).
+- Show identity details for visually identical actress conflicts (#572).
+
+### Changed
+
+- Consolidate shared error handling, config write protocols, URL parsing, scraper/workflow helpers, and baseline migration SQL embedding across CLI, API, scraper, database, and worker packages (#569, #589, #628, #663, #665, #692, #694, #695, #697–#706, #708–#723, #725, #726).
+- Remove unreachable fallback branches and simplify proven internal contracts across scraper, NFO, translation, database, and worker paths (#565, #566, #580, #629–#632, #634, #641–#656, #684, #686, #688).
+- Expand deterministic offline, cancellation, race, and native Windows/Linux contract coverage across API, CLI, database, filesystem, scraper, translation, update, and worker suites (#558–#564, #568, #570, #571, #574–#579, #581, #588, #590, #592, #595, #597–#627, #633, #635, #636, #639, #659–#662, #666–#677, #680–#683, #685, #689, #690, #707, #727, #730).
+- Pin Playwright CI jobs to Ubuntu 24.04 and accept an advanced base in console provenance checks (#587, #591).
+
 ## [v1.6.6] - 2026-10-31
 
 ### Added

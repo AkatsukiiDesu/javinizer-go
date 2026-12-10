@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/javinizer/javinizer-go/internal/commandutil"
 	"github.com/javinizer/javinizer-go/internal/logging"
 	"github.com/javinizer/javinizer-go/internal/models"
 	"github.com/javinizer/javinizer-go/internal/panicutil"
@@ -67,7 +68,9 @@ func (r *simpleRunner) Wait() error {
 	r.wg.Wait()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return errors.Join(r.errs...)
+	err := errors.Join(r.errs...)
+	r.errs = nil
+	return err
 }
 
 func (r *simpleRunner) Stop() {
@@ -117,32 +120,30 @@ type ProcessorOptions struct {
 	ScraperPriority []string
 }
 
-// processingCoordinator coordinates task execution for the TUI
+// BatchJobBuilder creates the persisted batch job for one processing run.
+type BatchJobBuilder func(files []string, spec commandutil.BatchJobSpec) (worker.StandaloneJob, error)
+
 type processingCoordinator struct {
 	runner    backgroundRunner
-	forwardCh chan worker.JobEvent
-	factory   worker.BatchJobFactoryInterface
+	forwardCh chan SortEvent
+	closeOnce sync.Once
+	newJob    BatchJobBuilder
 	registry  scrape.ScraperInstanceResolver
-	opts      atomic.Value // stores ProcessorOptions
+	opts      atomic.Value
 }
 
 // NewProcessingCoordinator creates a new processing coordinator.
-// factory is the BatchJobFactoryInterface for constructing batch jobs and phase
-// configs without reaching into worker internals. Per NEW-1: replaces the former
-// wf/matcher/posterGen fields with a single factory seam.
-// registry carries the scraper registry for runtime scraper resolution.
-// processorCfg carries the narrow set of fields the coordinator itself reads.
 func NewProcessingCoordinator(
 	runner backgroundRunner,
-	forwardCh chan worker.JobEvent,
-	factory worker.BatchJobFactoryInterface,
+	forwardCh chan SortEvent,
+	newJob BatchJobBuilder,
 	registry scrape.ScraperInstanceResolver,
 	processorCfg TUIProcessorConfig,
 	destPath string,
 	moveFiles bool,
 ) (*processingCoordinator, error) {
-	if factory == nil {
-		return nil, fmt.Errorf("batch job factory must not be nil")
+	if newJob == nil {
+		return nil, fmt.Errorf("batch job builder must not be nil")
 	}
 	if runner == nil {
 		return nil, fmt.Errorf("runner must not be nil")
@@ -154,7 +155,7 @@ func NewProcessingCoordinator(
 	pc := &processingCoordinator{
 		runner:    runner,
 		forwardCh: forwardCh,
-		factory:   factory,
+		newJob:    newJob,
 		registry:  registry,
 	}
 
@@ -183,7 +184,10 @@ func NewProcessingCoordinator(
 // loadOptions returns the current ProcessorOptions snapshot.
 // The returned struct is a value copy — callers can read fields without races.
 func (pc *processingCoordinator) loadOptions() ProcessorOptions {
-	return pc.opts.Load().(ProcessorOptions)
+	if v := pc.opts.Load(); v != nil {
+		return v.(ProcessorOptions)
+	}
+	return ProcessorOptions{}
 }
 
 // applyOptions loads the current ProcessorOptions, applies the mutator, and stores
@@ -264,16 +268,15 @@ func (pc *processingCoordinator) ProcessFiles(
 	if pc.registry == nil {
 		return fmt.Errorf("scraper registry is nil")
 	}
-	if pc.factory == nil {
-		return fmt.Errorf("batch job factory is nil")
+	if pc.newJob == nil {
+		return fmt.Errorf("batch job builder is nil")
 	}
 
 	logging.Debugf("ProcessFiles called with %d files", len(files))
 
-	// Collect matched file paths
 	filePaths := make([]string, 0, len(files))
+	fileMatches := make(map[string]models.FileMatchInfo, len(files))
 	for _, file := range files {
-		// Skip directories and unmatched files
 		if file.IsDir || !file.Matched {
 			continue
 		}
@@ -282,16 +285,23 @@ func (pc *processingCoordinator) ProcessFiles(
 			continue
 		}
 		filePaths = append(filePaths, file.Path)
-		_ = match // match data is passed through the matches map
+		fileMatches[file.Path] = match
 	}
 
 	if len(filePaths) == 0 {
 		return nil
 	}
 
-	// Submit a background task that uses BatchJob.Subscribe() for progress
+	optsSnapshot := pc.loadOptions()
+	if optsSnapshot.ScraperPriority != nil {
+		optsSnapshot.ScraperPriority = append([]string(nil), optsSnapshot.ScraperPriority...)
+	}
+	if optsSnapshot.CustomScraperPriority != nil {
+		optsSnapshot.CustomScraperPriority = append([]string(nil), optsSnapshot.CustomScraperPriority...)
+	}
+
 	if err := pc.runner.Go(func() error {
-		return pc.runBatchJob(ctx, filePaths)
+		return pc.runBatchJob(ctx, filePaths, fileMatches, optsSnapshot)
 	}); err != nil {
 		return fmt.Errorf("failed to start batch process: %w", err)
 	}
@@ -305,16 +315,19 @@ func (pc *processingCoordinator) Wait() error {
 	return pc.runner.Wait()
 }
 
-// Stop stops the background runner
+// Stop stops the background runner and closes the forward event channel once.
 func (pc *processingCoordinator) Stop() {
 	pc.runner.Stop()
+	pc.closeOnce.Do(func() {
+		if pc.forwardCh != nil {
+			close(pc.forwardCh)
+		}
+	})
 }
 
 // runBatchJob creates a BatchJob for the given files, subscribes to events,
 // and forwards per-movie progress to the JobEvent channel.
-func (pc *processingCoordinator) runBatchJob(ctx context.Context, filePaths []string) error {
-	// Load a single consistent snapshot of all options.
-	opts := pc.loadOptions()
+func (pc *processingCoordinator) runBatchJob(ctx context.Context, filePaths []string, fileMatches map[string]models.FileMatchInfo, opts ProcessorOptions) error {
 
 	// Derive the job context from the runner's cancellable context so that
 	// Stop() (which cancels the runner) propagates into job execution and the
@@ -331,8 +344,15 @@ func (pc *processingCoordinator) runBatchJob(ctx context.Context, filePaths []st
 		}
 	}()
 
-	factory := pc.factory
-	job := factory.CreateStandaloneJob(filePaths, worker.BatchJobOptions{})
+	skipOrganize := opts.UpdateMode || !opts.OrganizeEnabled
+	job, err := pc.newJob(filePaths, commandutil.BatchJobSpec{
+		Destination:  opts.DestPath,
+		SkipOrganize: skipOrganize,
+		DryRun:       opts.DryRun,
+	})
+	if err != nil {
+		return fmt.Errorf("failed to create batch job: %w", err)
+	}
 
 	scrapersCopy := []string(nil)
 	if opts.CustomScraperPriority != nil {
@@ -358,44 +378,56 @@ func (pc *processingCoordinator) runBatchJob(ctx context.Context, filePaths []st
 		return fmt.Errorf("invalid seam parameters: %w", resolveErr)
 	}
 
-	applyOpts := factory.NewApplyConfig(
-		workflow.OrganizeOptions{
+	applyOpts := worker.ApplyPhaseConfig{
+		OrganizeOptions: workflow.OrganizeOptions{
 			MoveFiles:   opts.MoveFiles,
 			LinkMode:    resolved.LinkMode,
 			ForceUpdate: opts.ForceUpdate,
 		},
-		workflow.MergeOptions{
+		MergeOptions: workflow.MergeOptions{
 			ForceOverwrite: !opts.UpdateMode,
 			ScalarStrategy: resolved.ScalarStrategy,
 			ArrayStrategy:  resolved.ArrayStrategy,
 		},
-		opts.DestPath,
-	)
+		Destination: opts.DestPath,
+	}
+	applyOpts.DryRun = opts.DryRun
 	applyOpts.GenerateNFO = opts.NFOEnabled
 	applyOpts.Download = opts.DownloadEnabled
 
 	applyOpts.DownloadExtrafanart = &opts.DownloadExtrafanartOverride
-	if opts.UpdateMode {
-		applyOpts.OrganizeOptions.Skip = true
-	}
+	applyOpts.OrganizeOptions.Skip = skipOrganize
 
 	job.SetRunOptions(
-		factory.NewScrapeConfig(scrapersCopy, false, opts.ForceRefresh),
+		worker.ScrapePhaseConfig{
+			SelectedScrapers: scrapersCopy,
+			Force:            opts.ForceRefresh,
+			FileMatchInfo:    fileMatches,
+		},
 		applyOpts,
 	)
 
+	var fwdWg sync.WaitGroup
+	var jobSub worker.JobEventSubscriber
 	if pc.forwardCh != nil {
-		jobSub := job.Subscribe()
+		jobSub = job.Subscribe()
+		fwdWg.Add(1)
 		go func() {
+			defer fwdWg.Done()
 			defer jobSub.Close()
 			for evt := range jobSub.Events() {
 				select {
-				case pc.forwardCh <- evt:
+				case pc.forwardCh <- translateJobEvent(evt):
 				default:
 				}
 			}
 		}()
 	}
 
-	return job.Run(jobCtx)
+	err = job.Run(jobCtx)
+	if jobSub != nil {
+		jobSub.Close()
+		fwdWg.Wait()
+	}
+	return err
 }

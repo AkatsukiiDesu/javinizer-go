@@ -150,6 +150,7 @@ func AcquireReplacementBusyEx(fs afero.Fs, dest string) (func(), string, error) 
 				discardBusyMarkerClaim(fs, path, file, claimIdentity)
 				return nil, "", fmt.Errorf("close replacement busy marker: %w", err)
 			}
+			SetHiddenAttribute(fs, path)
 			var releaseMu sync.Mutex
 			released := false
 			return func() {
@@ -163,7 +164,6 @@ func AcquireReplacementBusyEx(fs afero.Fs, dest string) (func(), string, error) 
 		if !os.IsExist(err) {
 			return nil, "", fmt.Errorf("create replacement busy marker: %w", err)
 		}
-
 		inspection, inspectErr := replacementBusyInspect(fs, path)
 		if inspectErr != nil {
 			return nil, "", fmt.Errorf("inspect replacement busy marker: %w", inspectErr)
@@ -562,9 +562,6 @@ func releaseReplacementBusy(fs afero.Fs, path, token string, claimed *BoundInsta
 		Prove: func(moved os.FileInfo) error {
 			if err := VerifiedSourceProofFromBoundInstallIdentity(fs, observed)(scratch, moved); err != nil {
 				return fmt.Errorf("marker taken aside from %s is not the claimed object: %w", path, errors.Join(ErrTakeAsideForeign, err))
-			}
-			if !asideSameObject(moved, observed.FileInfo()) {
-				return fmt.Errorf("marker taken aside from %s is not the observed token object — foreign marker preserved: %w", path, ErrTakeAsideForeign)
 			}
 			return nil
 		},

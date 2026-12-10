@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -417,6 +418,29 @@ func validateConfigStructure(cfg *Config) error {
 		return fmt.Errorf("system.image_cache_max_size_mb must be >= 0 (0 disables the quota)")
 	}
 
+	if cfg.Server.Port < 0 || cfg.Server.Port > 65535 {
+		return fmt.Errorf("server.port must be between 0 and 65535")
+	}
+
+	if cfg.Matching.RegexEnabled && cfg.Matching.RegexPattern != "" {
+		if _, err := regexp.Compile(cfg.Matching.RegexPattern); err != nil {
+			return fmt.Errorf("file_matching.regex_pattern is invalid: %w", err)
+		}
+	}
+
+	if cfg.Logging.Level != "" {
+		switch strings.ToLower(cfg.Logging.Level) {
+		case "panic", "fatal", "error", "warn", "warning", "info", "debug", "trace":
+		default:
+			return fmt.Errorf("logging.level must be one of: trace, debug, info, warn, warning, error, fatal, panic")
+		}
+	}
+	switch strings.ToLower(cfg.Logging.Format) {
+	case "", "text", "json":
+	default:
+		return fmt.Errorf("logging.format must be one of: text, json")
+	}
+
 	// Validate logging rotation settings
 	if cfg.Logging.MaxSizeMB < 0 {
 		return fmt.Errorf("logging.max_size_mb must be >= 0")
@@ -449,6 +473,14 @@ func validateConfigStructure(cfg *Config) error {
 		if _, err := operationmode.ParseOperationMode(rawMode); err != nil {
 			return fmt.Errorf("output.operation_mode is invalid: %w", err)
 		}
+	}
+
+	mf := cfg.Output.MediaFormat
+	if mf.MaxImageWidth < 0 || mf.MaxImageHeight < 0 || mf.MaxImageSizeKB < 0 {
+		return fmt.Errorf("output.max_image_width, max_image_height and max_image_size_kb must be 0 (no limit) or positive")
+	}
+	if limited := mf.MaxImageWidth > 0 || mf.MaxImageHeight > 0 || mf.MaxImageSizeKB > 0; limited && (mf.ImageQuality < 1 || mf.ImageQuality > 100) {
+		return fmt.Errorf("output.image_quality must be between 1 and 100 when an image limit is set")
 	}
 
 	switch cfg.Output.MediaFormat.PosterFallbackMode {

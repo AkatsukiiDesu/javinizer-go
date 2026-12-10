@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/javinizer/javinizer-go/internal/commandutil"
-	"github.com/javinizer/javinizer-go/internal/config"
 	"github.com/javinizer/javinizer-go/internal/database"
 	"github.com/javinizer/javinizer-go/internal/models"
 	"github.com/spf13/cobra"
@@ -52,18 +51,13 @@ func runLogsList(cmd *cobra.Command, args []string, configFile string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	cfg, err := config.LoadOrCreate(configFile)
+	_, db, err := commandutil.OpenCLIDB(context.Background(), configFile)
 	if err != nil {
-		return fmt.Errorf("failed to load config: %w", err)
+		return err
 	}
+	defer func() { _ = db.Close() }()
 
-	deps, err := commandutil.NewDependencies(cfg)
-	if err != nil {
-		return fmt.Errorf("failed to initialize dependencies: %w", err)
-	}
-	defer func() { _ = deps.Close() }()
-
-	eventRepo := database.NewEventRepository(deps.DB)
+	eventRepo := database.NewEventRepository(db)
 
 	limit, _ := cmd.Flags().GetInt("limit")
 	eventTypeStr, _ := cmd.Flags().GetString("type")
@@ -112,8 +106,8 @@ func runLogsList(cmd *cobra.Command, args []string, configFile string) error {
 	for _, event := range events {
 		timeStr := event.CreatedAt.Format("2006-01-02 15:04:05")
 		msg := event.Message
-		if len(msg) > 60 {
-			msg = msg[:57] + "..."
+		if runes := []rune(msg); len(runes) > 60 {
+			msg = string(runes[:57]) + "..."
 		}
 
 		fmt.Printf("%-6d %-10s %-8s %-12s %-20s %s\n",
@@ -136,8 +130,8 @@ func runLogsList(cmd *cobra.Command, args []string, configFile string) error {
 				}
 				if errVal, ok := ctx["error"]; ok && errVal != nil {
 					errStr := fmt.Sprintf("%v", errVal)
-					if len(errStr) > 80 {
-						errStr = errStr[:77] + "..."
+					if runes := []rune(errStr); len(runes) > 80 {
+						errStr = string(runes[:77]) + "..."
 					}
 					fmt.Printf("       \x1b[31mError: %s\x1b[0m\n", errStr)
 				}
@@ -155,18 +149,13 @@ func runLogsStats(cmd *cobra.Command, args []string, configFile string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	cfg, err := config.LoadOrCreate(configFile)
+	_, db, err := commandutil.OpenCLIDB(context.Background(), configFile)
 	if err != nil {
-		return fmt.Errorf("failed to load config: %w", err)
+		return err
 	}
+	defer func() { _ = db.Close() }()
 
-	deps, err := commandutil.NewDependencies(cfg)
-	if err != nil {
-		return fmt.Errorf("failed to initialize dependencies: %w", err)
-	}
-	defer func() { _ = deps.Close() }()
-
-	eventRepo := database.NewEventRepository(deps.DB)
+	eventRepo := database.NewEventRepository(db)
 
 	total, err := eventRepo.Count(ctx)
 	if err != nil {

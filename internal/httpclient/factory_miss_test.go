@@ -1,7 +1,10 @@
 package httpclient
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -10,6 +13,7 @@ import (
 	"github.com/javinizer/javinizer-go/internal/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/proxy"
 )
 
 // --- NewTransport: SOCKS5 with auth (lines 80-91) ---
@@ -81,7 +85,7 @@ func TestMiss_FlareSolverr_ResolveURL_SessionCreateFailFallback(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	html, cookies, err := fs.ResolveURL("https://example.com")
+	html, cookies, err := fs.ResolveURLCtx(context.Background(), "https://example.com")
 	require.NoError(t, err)
 	assert.Equal(t, "<html>one-off</html>", html)
 	assert.Len(t, cookies, 1)
@@ -103,7 +107,7 @@ func TestMiss_FlareSolverr_ResolveURLRequest_Non200Status(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, _, err = fs.resolveURLRequest("https://example.com", "")
+	_, _, err = fs.resolveURLRequest(context.Background(), "https://example.com", "")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "status 500")
 }
@@ -124,7 +128,7 @@ func TestMiss_FlareSolverr_ResolveURLRequest_StatusNotOk(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, _, err = fs.resolveURLRequest("https://example.com", "")
+	_, _, err = fs.resolveURLRequest(context.Background(), "https://example.com", "")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "something went wrong")
 }
@@ -180,7 +184,7 @@ func TestMiss_NewRestyClientWithFlareSolverr_EnabledWithProxy(t *testing.T) {
 func TestMiss_FlareSolverr_ResetPersistentSession_EmptySessionID(t *testing.T) {
 	fs := &FlareSolverr{}
 	// Should be a no-op with empty sessionID
-	fs.resetPersistentSessionLocked("")
+	fs.resetPersistentSession("")
 	assert.Equal(t, "", fs.persistentSessionID)
 }
 
@@ -233,49 +237,36 @@ func TestMiss_FlareSolverr_ResolveURLWithSession_CachedCookies(t *testing.T) {
 	assert.Equal(t, "cached", cookies[0].Name)
 }
 
-// --- FlareSolverr: ResolveURL persistent session retry then one-off success ---
+type plainDialer struct {
+	called bool
+	err    error
+}
 
-func TestMiss_FlareSolverr_ResolveURL_PersistentSessionRetryOneOff(t *testing.T) {
-	callCount := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		callCount++
-		var reqBody map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
-			w.WriteHeader(500)
-			return
-		}
-		cmd, _ := reqBody["cmd"].(string)
-		switch cmd {
-		case "sessions.create":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"status":"ok","session":"retry-session"}`))
-		case "request.get":
-			// All session requests fail; one-off succeeds
-			sid, _ := reqBody["session"].(string)
-			if sid != "" {
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"status":"error","message":"session expired"}`))
-			} else {
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"status":"ok","solution":{"response":"<html>one-off-fallback</html>","cookies":[]}}`))
-			}
-		case "sessions.destroy":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"status":"ok"}`))
-		default:
-			w.WriteHeader(400)
-		}
-	}))
-	defer server.Close()
+func (d *plainDialer) Dial(string, string) (net.Conn, error) {
+	d.called = true
+	return nil, d.err
+}
 
-	fs, err := newFlareSolverr(&models.FlareSolverrConfig{
-		URL:        server.URL,
-		Timeout:    30,
-		MaxRetries: 3,
-	})
+func TestMiss_NewTransport_SOCKS5DialerErrorAndFallback(t *testing.T) {
+	orig := socks5Dialer
+	t.Cleanup(func() { socks5Dialer = orig })
+
+	socks5Dialer = func(string, string, *proxy.Auth, proxy.Dialer) (proxy.Dialer, error) {
+		return nil, errors.New("synthetic socks5 error")
+	}
+	transport, err := NewTransport(&models.ProxyProfile{URL: "socks5://localhost:1080"})
+	require.Nil(t, transport)
+	require.ErrorContains(t, err, "failed to create SOCKS5 dialer")
+
+	stub := &plainDialer{err: errors.New("synthetic dial error")}
+	socks5Dialer = func(string, string, *proxy.Auth, proxy.Dialer) (proxy.Dialer, error) {
+		return stub, nil
+	}
+	transport, err = NewTransport(&models.ProxyProfile{URL: "socks5://localhost:1080"})
 	require.NoError(t, err)
-
-	html, _, err := fs.ResolveURL("https://example.com")
-	require.NoError(t, err)
-	assert.Equal(t, "<html>one-off-fallback</html>", html)
+	require.NotNil(t, transport)
+	require.NotNil(t, transport.DialContext)
+	_, dialErr := transport.DialContext(context.Background(), "tcp", "example.com:80")
+	require.ErrorIs(t, dialErr, stub.err)
+	require.True(t, stub.called)
 }

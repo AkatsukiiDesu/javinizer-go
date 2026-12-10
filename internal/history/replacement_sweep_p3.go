@@ -117,6 +117,18 @@ func IsReplacementBackupName(name string) bool {
 	return replacementBackupName.MatchString(name)
 }
 
+func destinationBaseFromBackupName(baseName string) string {
+	stem := strings.TrimSuffix(baseName, replacementBackupName.FindString(baseName))
+	return fsutil.StripHiddenBackupPrefix(stem)
+}
+
+func resolveBackupDestination(idx *replacementLedgerIndex, dirSlash, baseName, backupKey string) string {
+	if recorded := idx.journaledDest[backupKey]; recorded != "" {
+		return filepath.FromSlash(dirSlash + "/" + filepath.Base(restoreOSPath(recorded)))
+	}
+	return filepath.FromSlash(dirSlash + "/" + destinationBaseFromBackupName(baseName))
+}
+
 // warnRetainedUnjournaledBackup keeps name-only matches inspectable. Marker
 // shape is not ownership proof, so the conservative restore posture leaves
 // manual deletion to the user when no journal entry proves Javinizer created it.
@@ -181,7 +193,7 @@ func quarantineReplacementBackupForRemoval(fs afero.Fs, backup, phase string, en
 	}
 	if handle == nil {
 		// The journaled name was genuinely absent — removed already.
-		return &replacementBackupQuarantine{fs: fs, backup: backup, phase: phase, unlinked: true}, nil
+		return fsutil.NewUnlinkedBackupQuarantineHold(fs, backup, phase), nil
 	}
 	defer func() { _ = handle.Close() }()
 	hold, err := quarantineVerifiedBackup(fs, backup, phase, handle, verified)
@@ -200,7 +212,7 @@ func quarantineReplacementBackupForPrune(fs afero.Fs, backup, phase string, entr
 		return nil, err
 	}
 	if handle == nil {
-		return &replacementBackupQuarantine{fs: fs, backup: backup, phase: phase, unlinked: true}, nil
+		return fsutil.NewUnlinkedBackupQuarantineHold(fs, backup, phase), nil
 	}
 	defer func() { _ = handle.Close() }()
 	return quarantineVerifiedBackup(fs, backup, phase, handle, verified)
@@ -670,23 +682,23 @@ func (s *ReplacementSweeper) pruneOperationBackup(ctx context.Context, opID uint
 	}
 	hold, err := quarantineReplacementBackupForPrune(s.fs, entry.Backup, phase, &entry, nil)
 	if err != nil {
-		if hold != nil && hold.moved {
-			return false, errors.Join(err, s.persistPruneQuarantine(opID, entry, hold.quarantine))
+		if hold != nil && hold.Moved() {
+			return false, errors.Join(err, s.persistPruneQuarantine(opID, entry, hold.QuarantinePath()))
 		}
 		return false, err
 	}
-	if hold == nil || hold.unlinked {
+	if hold == nil || hold.Unlinked() {
 		return false, fmt.Errorf("backup %s is absent during prune", entry.Backup)
 	}
 	if err := ctx.Err(); err != nil {
 		return false, s.joinPruneRestoreFailure(opID, entry, hold, err)
 	}
 	if claim != nil && claim.abandonIfRevoked("prune backup unlink", entry.Backup, entry.Destination) {
-		return false, errors.Join(fsutil.ErrReplacementBusy, s.persistPruneQuarantine(opID, entry, hold.quarantine))
+		return false, errors.Join(fsutil.ErrReplacementBusy, s.persistPruneQuarantine(opID, entry, hold.QuarantinePath()))
 	}
-	if err := hold.removeVerified(); err != nil {
-		if hold.moved {
-			return false, errors.Join(err, s.persistPruneQuarantine(opID, entry, hold.quarantine))
+	if err := hold.RemoveVerified(); err != nil {
+		if hold.Moved() {
+			return false, errors.Join(err, s.persistPruneQuarantine(opID, entry, hold.QuarantinePath()))
 		}
 		return false, err
 	}
@@ -696,8 +708,8 @@ func (s *ReplacementSweeper) pruneOperationBackup(ctx context.Context, opID uint
 // joinPruneRestoreFailure retains a durable ledger pointer to the quarantine
 // name when compensation cannot restore the original backup name.
 func (s *ReplacementSweeper) joinPruneRestoreFailure(opID uint, entry models.ReplacementEntry, hold *replacementBackupQuarantine, cause error) error {
-	if restoreErr := hold.restore(); restoreErr != nil {
-		return errors.Join(cause, restoreErr, s.persistPruneQuarantine(opID, entry, hold.quarantine))
+	if restoreErr := hold.Restore(); restoreErr != nil {
+		return errors.Join(cause, restoreErr, s.persistPruneQuarantine(opID, entry, hold.QuarantinePath()))
 	}
 	return cause
 }
@@ -842,6 +854,7 @@ type replacementLedgerIndex struct {
 	// removal legs on stale evidence alone — an ownership decision only the
 	// LIVE ledger may authorize (the orphan posture retains + warns instead).
 	journaled       map[string]*models.BatchFileOperation // backup path → owning row
+	journaledDest   map[string]string                     // backup path → journaled destination
 	dirs            map[string]bool                       // directories holding journaled destinations
 	refusedPendings []rearmRefusedLedgerEntry
 	prunePendings   []prunePendingLedgerEntry // wave-29: ledger-only rearm-refused pendings
@@ -888,6 +901,7 @@ func (s *ReplacementSweeper) index(ctx context.Context) (*replacementLedgerIndex
 	rows = append(rows, ledgerRows...)
 	idx := &replacementLedgerIndex{
 		journaled:               map[string]*models.BatchFileOperation{},
+		journaledDest:           map[string]string{},
 		dirs:                    map[string]bool{},
 		pruneQuarantineFailures: make(map[string]bool),
 	}
@@ -905,6 +919,7 @@ func (s *ReplacementSweeper) index(ctx context.Context) (*replacementLedgerIndex
 		for _, rep := range gf.Replacements {
 			backupSlash := sweepSlash(rep.Backup)
 			idx.journaled[backupSlash] = row
+			idx.journaledDest[backupSlash] = rep.Destination
 			if rep.RestorePending && rep.PendingKind() == models.RestorePendingKindPrune {
 				idx.prunePendings = append(idx.prunePendings, prunePendingLedgerEntry{
 					rowID: row.ID, backup: rep.Backup, journalBackup: rep.Backup, dest: rep.Destination, backupSlash: backupSlash,
@@ -1226,8 +1241,8 @@ func (s *ReplacementSweeper) SweepDestinations(ctx context.Context, destinations
 			// belonging to a destination the caller never named. Both sides are
 			// compared under the probe-aware sweepSlash key, so separator and
 			// case normalization stay exactly DestKey-consistent.
-			candidateDest := sweepSlash(filepath.Join(g.enumDir,
-				strings.TrimSuffix(e.Name(), replacementBackupName.FindString(e.Name()))))
+			backupKey := sweepSlash(filepath.FromSlash(g.enumDir + "/" + e.Name()))
+			candidateDest := sweepSlash(resolveBackupDestination(idx, g.enumDir, e.Name(), backupKey))
 			matched := false
 			for _, destKey := range g.destKeys {
 				if candidateDest == destKey {
@@ -1261,7 +1276,7 @@ func (s *ReplacementSweeper) sweepOne(ctx context.Context, idx *replacementLedge
 	// plus conditional case folding); actual fs paths keep their recorded case.
 	backupKey := sweepSlash(backup)
 
-	dest := strings.TrimSuffix(backup, replacementBackupName.FindString(e.Name()))
+	dest := resolveBackupDestination(idx, dirSlash, e.Name(), backupKey)
 
 	// The marker is an on-disk cross-process exclusion. Acquire it before
 	// reading or changing ownership state: the downloader creates the same
@@ -1331,6 +1346,7 @@ func (s *ReplacementSweeper) sweepOne(ctx context.Context, idx *replacementLedge
 		// consults only state still present in the ledger.
 		if s.restoreAndConsume(ctx, owner, backup, dest, backupKey, claim) {
 			delete(idx.journaled, backupKey)
+			delete(idx.journaledDest, backupKey)
 			return 1
 		}
 		return 0
@@ -1678,21 +1694,21 @@ func (s *ReplacementSweeper) restoreAndConsume(ctx context.Context, row *models.
 		}
 		hold, rmErr := quarantineReplacementBackupForRemoval(s.fs, backup, "replacement sweep", nil, backupInfoBeforeCopy)
 		if rmErr == nil && !restoredDestStillOurs(s.fs, dest, restoredID) {
-			if rerr := hold.restore(); rerr != nil {
+			if rerr := hold.Restore(); rerr != nil {
 				// Wave-36 (codex local review round 6, PR#215 finding F3): the
 				// move-back failed — the backup name is unowned (a foreign claimant
 				// holds it or the publish wedged) while the verified bytes stay
 				// recoverable at the quarantine name. No journal entry survives to
 				// mark on this leg (consumed elsewhere), so the failure only surfaces:
 				// the foreign occupant and the quarantined bytes both stay intact.
-				logging.Warnf("replacement sweep %s: restored destination %s diverged after the backup was quarantined AND the verified move-back failed (%v) — the unowned backup name keeps its occupant, verified bytes recoverable at the quarantine name %s; nothing consumed, nothing removed", backup, dest, rerr, hold.quarantine)
+				logging.Warnf("replacement sweep %s: restored destination %s diverged after the backup was quarantined AND the verified move-back failed (%v) — the unowned backup name keeps its occupant, verified bytes recoverable at the quarantine name %s; nothing consumed, nothing removed", backup, dest, rerr, hold.QuarantinePath())
 				return false
 			}
 			logging.Warnf("replacement sweep %s: restored destination %s diverged after the backup was quarantined (foreign swap or deletion inside the check-to-delete window) — backup restored to its journaled name, destination untouched", backup, dest)
 			return false
 		}
 		if rmErr == nil {
-			rmErr = hold.removeVerified()
+			rmErr = hold.RemoveVerified()
 		}
 		if rmErr != nil {
 			return false
@@ -1730,7 +1746,7 @@ func (s *ReplacementSweeper) restoreAndConsume(ctx context.Context, row *models.
 	}
 	hold, rmErr := quarantineReplacementBackupForRemoval(s.fs, backup, "replacement sweep", journaledEntryFacts(row, backupSlash), backupInfoBeforeCopy)
 	if rmErr == nil && !restoredDestStillOurs(s.fs, dest, restoredID) {
-		if rerr := hold.restore(); rerr != nil {
+		if rerr := hold.Restore(); rerr != nil {
 			// Wave-36 (codex local review round 6, PR#215 finding F3): the
 			// move-back failed — the journaled name is unowned (a foreign
 			// claimant holds it or the publish wedged) while the verified bytes
@@ -1751,9 +1767,9 @@ func (s *ReplacementSweeper) restoreAndConsume(ctx context.Context, row *models.
 			}
 			s.rememberPendingRemovalKind(backupSlash, models.RestorePendingKindRearmRefused)
 			if markErr := s.persistRestorePendingMarkerKind(ctx, row.ID, backupSlash, models.RestorePendingKindRearmRefused); markErr != nil {
-				logging.Warnf("replacement sweep %s: restored destination %s diverged after the backup was quarantined, the verified move-back failed (%v), AND the rearm-refused marker could not be persisted (%v) — entry left armed, foreign name untouched, verified bytes recoverable at %s", backup, dest, rerr, markErr, hold.quarantine)
+				logging.Warnf("replacement sweep %s: restored destination %s diverged after the backup was quarantined, the verified move-back failed (%v), AND the rearm-refused marker could not be persisted (%v) — entry left armed, foreign name untouched, verified bytes recoverable at %s", backup, dest, rerr, markErr, hold.QuarantinePath())
 			} else {
-				logging.Warnf("replacement sweep %s: restored destination %s diverged after the backup was quarantined and the verified move-back failed (%v) — entry marked restore-pending (rearm-refused), foreign name untouched, verified bytes recoverable at %s", backup, dest, rerr, hold.quarantine)
+				logging.Warnf("replacement sweep %s: restored destination %s diverged after the backup was quarantined and the verified move-back failed (%v) — entry marked restore-pending (rearm-refused), foreign name untouched, verified bytes recoverable at %s", backup, dest, rerr, hold.QuarantinePath())
 			}
 			return false
 		}
@@ -1761,7 +1777,7 @@ func (s *ReplacementSweeper) restoreAndConsume(ctx context.Context, row *models.
 		return false
 	}
 	if rmErr == nil {
-		rmErr = hold.removeVerified()
+		rmErr = hold.RemoveVerified()
 	}
 	if rmErr != nil {
 		// Wave-52 (round 7, finding F1, stages c+e): the failed removal's
@@ -2029,18 +2045,18 @@ func (s *ReplacementSweeper) retryPendingRemovalClaimed(ctx context.Context, row
 		hold, rmErr := quarantineReplacementBackupForRemoval(s.fs, backup, "replacement sweep", nil, nil)
 		if rmErr == nil {
 			if _, derr := lstatRestoreSource(s.fs, dest); derr != nil {
-				if rerr := hold.restore(); rerr != nil {
+				if rerr := hold.Restore(); rerr != nil {
 					// Wave-36 (codex local review round 6, PR#215 finding F3): the
 					// move-back failed and no durable entry survives on this legacy leg
 					// — the failure only surfaces: the unowned backup name keeps its
 					// occupant, the verified bytes stay at the quarantine name.
-					logging.Warnf("replacement sweep %s: pending cleanup kept — destination %s not present after the backup was quarantined (%v) AND the verified move-back failed (%v); the unowned backup name keeps its occupant, verified bytes recoverable at the quarantine name %s", backup, dest, derr, rerr, hold.quarantine)
+					logging.Warnf("replacement sweep %s: pending cleanup kept — destination %s not present after the backup was quarantined (%v) AND the verified move-back failed (%v); the unowned backup name keeps its occupant, verified bytes recoverable at the quarantine name %s", backup, dest, derr, rerr, hold.QuarantinePath())
 					return false
 				}
 				logging.Warnf("replacement sweep %s: pending cleanup kept — destination %s not present after the backup was quarantined (%v); backup restored to its journaled name", backup, dest, derr)
 				return false
 			}
-			rmErr = hold.removeVerified()
+			rmErr = hold.RemoveVerified()
 		}
 		if rmErr != nil {
 			return false
@@ -2153,12 +2169,12 @@ func (s *ReplacementSweeper) retryPendingRemovalClaimed(ctx context.Context, row
 	} else {
 		hold, rmErr = quarantineReplacementBackupForRemoval(s.fs, backup, "replacement sweep", &durableEntry, backupInfo)
 	}
-	if rmErr != nil && effectiveKind == models.RestorePendingKindPrune && hold != nil && hold.moved {
-		_ = s.persistPruneQuarantineLocked(rowID, durableEntry, hold.quarantine)
+	if rmErr != nil && effectiveKind == models.RestorePendingKindPrune && hold != nil && hold.Moved() {
+		_ = s.persistPruneQuarantineLocked(rowID, durableEntry, hold.QuarantinePath())
 	}
 	if rmErr == nil && effectiveKind != models.RestorePendingKindPrune {
 		if _, derr := lstatRestoreSource(s.fs, dest); derr != nil {
-			if rerr := hold.restore(); rerr != nil {
+			if rerr := hold.Restore(); rerr != nil {
 				// Wave-36 (codex local review round 6, PR#215 finding F3): the
 				// move-back failed — the journaled name is unowned while the
 				// verified bytes stay recoverable at the quarantine name, so the
@@ -2175,9 +2191,9 @@ func (s *ReplacementSweeper) retryPendingRemovalClaimed(ctx context.Context, row
 				}
 				s.rememberPendingRemovalKind(backupSlash, models.RestorePendingKindRearmRefused)
 				if markErr := s.persistRestorePendingMarkerKind(ctx, rowID, backupSlash, models.RestorePendingKindRearmRefused); markErr != nil {
-					logging.Warnf("replacement sweep %s: pending cleanup kept — destination %s not present after the backup was quarantined (%v), the verified move-back failed (%v), AND the rearm-refused marker could not be persisted (%v); verified bytes recoverable at the quarantine name %s", backup, dest, derr, rerr, markErr, hold.quarantine)
+					logging.Warnf("replacement sweep %s: pending cleanup kept — destination %s not present after the backup was quarantined (%v), the verified move-back failed (%v), AND the rearm-refused marker could not be persisted (%v); verified bytes recoverable at the quarantine name %s", backup, dest, derr, rerr, markErr, hold.QuarantinePath())
 				} else {
-					logging.Warnf("replacement sweep %s: pending cleanup kept — destination %s not present after the backup was quarantined (%v) and the verified move-back failed (%v); entry upgraded to the rearm-refused pending kind, verified bytes recoverable at the quarantine name %s", backup, dest, derr, rerr, hold.quarantine)
+					logging.Warnf("replacement sweep %s: pending cleanup kept — destination %s not present after the backup was quarantined (%v) and the verified move-back failed (%v); entry upgraded to the rearm-refused pending kind, verified bytes recoverable at the quarantine name %s", backup, dest, derr, rerr, hold.QuarantinePath())
 				}
 				return false
 			}
@@ -2187,7 +2203,7 @@ func (s *ReplacementSweeper) retryPendingRemovalClaimed(ctx context.Context, row
 		}
 	}
 	if rmErr == nil {
-		rmErr = hold.removeVerified()
+		rmErr = hold.RemoveVerified()
 	}
 	if rmErr != nil {
 		// Wave-52 (round 7, finding F1, stage c): the removal-failure marker

@@ -201,7 +201,7 @@ func TestCommitResultKeySets(t *testing.T) {
 
 	t.Run("alias-key commit folds stored content-id", func(t *testing.T) {
 		store := makeStore()
-		wrapped := &familyKeyedResultMap{ResultMapAccessor: store, registry: newKeyedMutexRegistry()}
+		wrapped := &familyKeyedResultMap{Store: store, registry: newKeyedMutexRegistry()}
 		cur, err := store.GetMovieResult("/f/a.mp4")
 		require.NoError(t, err)
 		incoming := &resultstore.MovieResult{ResultID: "res-1", Movie: &models.Movie{ID: "AL-9"}}
@@ -242,6 +242,9 @@ func TestDeleteJobDrainLoop(t *testing.T) {
 		require.ErrorIs(t, err, ErrJobGone)
 	})
 	t.Run("drain timeout on a stuck lease", func(t *testing.T) {
+		origTimeout := deleteJobDrainTimeout
+		deleteJobDrainTimeout = 150 * time.Millisecond
+		t.Cleanup(func() { deleteJobDrainTimeout = origTimeout })
 		s := freshStore(t)
 		job := seedJobLifecycle(t, s, models.JobStatusCompleted, "")
 		rel, err := s.AcquireSharedLease(job.ID.String())
@@ -250,7 +253,7 @@ func TestDeleteJobDrainLoop(t *testing.T) {
 		start := time.Now()
 		err = s.DeleteJob(job.ID.String())
 		require.ErrorContains(t, err, "timed out")
-		assert.GreaterOrEqual(t, time.Since(start), 4500*time.Millisecond)
+		assert.GreaterOrEqual(t, time.Since(start), 100*time.Millisecond)
 	})
 }
 
@@ -394,20 +397,17 @@ func TestDeleteJobPostLeaseRunningObserved(t *testing.T) {
 
 // Pending job whose done channel never closes hits the 5s wait timeout.
 func TestDeleteJobPendingDoneTimeout(t *testing.T) {
-	if testing.Short() {
-		t.Skip("wait-timeout arm costs ~5s wall clock")
-	}
+	origTimeout := deleteJobPendingDoneTimeout
+	deleteJobPendingDoneTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { deleteJobPendingDoneTimeout = origTimeout })
 	s := freshStore(t)
 	job := seedJobLifecycle(t, s, models.JobStatusPending, "")
-	// Cancel() would close done and short-circuit the drain select; simulate a
-	// pre-cancelled-but-still-Pending job (already mid-teardown) to force the
-	// timeout path.
 	job.lifecycle.mu.Lock()
 	job.lifecycle.cancelled = true
 	job.lifecycle.mu.Unlock()
 	start := time.Now()
 	require.NoError(t, s.DeleteJob(job.ID.String()))
-	assert.GreaterOrEqual(t, time.Since(start), 4500*time.Millisecond)
+	assert.GreaterOrEqual(t, time.Since(start), 100*time.Millisecond)
 	assert.True(t, s.IsTombstoned(job.ID.String()))
 }
 
@@ -446,7 +446,7 @@ func TestExcludeFamilyCommitterFoldCancelIntoTx(t *testing.T) {
 	lc := &JobLifecycle{Status: models.JobStatusRunning, done: make(chan struct{})}
 	capturedInTx := make(chan models.JobStatus, 1)
 	committer := NewEditCommitter(&okTransactor{}, newKeyedMutexRegistry(), "JOB-FC", newKeyedMutexRegistry())
-	pe := NewPosterEditor(store, store, nil)
+	pe := NewPosterEditor(store, nil)
 	pe.attachEnv(&posterEditEnv{
 		committer: committer,
 		envelope: func(map[string]*resultstore.MovieResult, map[string]*resultstore.ProvenanceData, map[string]bool) (*models.Job, error) {
@@ -464,7 +464,7 @@ func TestExcludeFamilyCommitterFoldCancelIntoTx(t *testing.T) {
 func TestScrapePhaseRunDeferPersistsThroughEmptyRun(t *testing.T) {
 	calls := 0
 	persist := persistFunc(func() error { calls++; return errors.New("disk read-only") })
-	p := &scrapePhase{}
+	p := &ScrapePhase{}
 	lifecycle := &JobLifecycle{Status: models.JobStatusRunning, done: make(chan struct{}), phaseDone: make(chan struct{}), CancelFunc: func() {}}
 	inputs := scrapePhaseInputs{
 		JobID:       models.NewJobID(),

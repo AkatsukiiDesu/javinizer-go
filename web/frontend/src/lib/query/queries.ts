@@ -1,6 +1,5 @@
 import { createQuery } from '@tanstack/svelte-query';
 import { apiClient } from '$lib/api/client';
-import { listTokens } from '$lib/api/tokens';
 import { isTerminalStatus } from '$lib/utils/job-progress';
 
 export function createConfigQuery(enabled?: () => boolean) {
@@ -8,16 +7,28 @@ export function createConfigQuery(enabled?: () => boolean) {
 		queryKey: ['config'],
 		queryFn: () => apiClient.getConfig(),
 		staleTime: 30_000,
-		enabled: enabled?.()
+		enabled: enabled?.(),
 	}));
 }
 
-export function createScrapersQuery() {
+export function createProfilesQuery(enabled?: () => boolean) {
 	return createQuery(() => ({
-		queryKey: ['scrapers'],
-		queryFn: () => apiClient.getScrapers(),
+		queryKey: ['profiles'],
+		queryFn: () => apiClient.listProfiles(),
 		staleTime: 30_000,
+		enabled: enabled?.(),
 	}));
+}
+
+export function createScrapersQuery(getProfileId?: () => string | null | undefined) {
+	return createQuery(() => {
+		const profileId = getProfileId?.()?.trim() || undefined;
+		return {
+			queryKey: profileId ? ['scrapers', profileId] : ['scrapers'],
+			queryFn: () => apiClient.getScrapers(profileId),
+			staleTime: 30_000,
+		};
+	});
 }
 
 export function createBatchJobsQuery() {
@@ -50,12 +61,19 @@ export function createJobOperationsQuery(jobId: string) {
 	}));
 }
 
-export function createGenreReplacementsQuery(opts?: { limit?: number }) {
-	return createQuery(() => ({
-		queryKey: ['genre-replacements'],
-		queryFn: () => apiClient.listGenreReplacements({ limit: opts?.limit ?? 500 }),
-		staleTime: 30_000,
-	}));
+export function createGenreReplacementsQuery(
+	opts?: { limit?: number; offset?: number } | (() => { limit?: number; offset?: number }),
+) {
+	return createQuery(() => {
+		const resolved = typeof opts === 'function' ? opts() : opts;
+		const limit = resolved?.limit ?? 500;
+		const offset = resolved?.offset ?? 0;
+		return {
+			queryKey: ['genre-replacements', limit, offset],
+			queryFn: () => apiClient.listGenreReplacements(offset > 0 ? { limit, offset } : { limit }),
+			staleTime: 30_000,
+		};
+	});
 }
 
 export function createIgnoredGenresQuery() {
@@ -74,18 +92,25 @@ export function createFavoriteGenresQuery() {
 	}));
 }
 
-export function createWordReplacementsQuery(opts?: { limit?: number }) {
-	return createQuery(() => ({
-		queryKey: ['word-replacements'],
-		queryFn: () => apiClient.listWordReplacements({ limit: opts?.limit ?? 200 }),
-		staleTime: 30_000,
-	}));
+export function createWordReplacementsQuery(
+	opts?: { limit?: number; offset?: number } | (() => { limit?: number; offset?: number }),
+) {
+	return createQuery(() => {
+		const resolved = typeof opts === 'function' ? opts() : opts;
+		const limit = resolved?.limit ?? 200;
+		const offset = resolved?.offset ?? 0;
+		return {
+			queryKey: ['word-replacements', limit, offset],
+			queryFn: () => apiClient.listWordReplacements(offset > 0 ? { limit, offset } : { limit }),
+			staleTime: 30_000,
+		};
+	});
 }
 
 export function createApiTokensQuery() {
 	return createQuery(() => ({
 		queryKey: ['api-tokens'],
-		queryFn: () => listTokens(),
+		queryFn: () => apiClient.listTokens(),
 		staleTime: 30_000,
 	}));
 }

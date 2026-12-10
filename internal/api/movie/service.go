@@ -2,8 +2,8 @@ package movie
 
 import (
 	"context"
-	"time"
 
+	"github.com/javinizer/javinizer-go/internal/api/core"
 	"github.com/javinizer/javinizer-go/internal/database"
 	"github.com/javinizer/javinizer-go/internal/models"
 	"github.com/javinizer/javinizer-go/internal/poster"
@@ -23,8 +23,11 @@ type MovieDeps struct {
 	HistoryRepo          database.HistoryRepositoryInterface
 	WorkflowFn           WorkflowFunc
 	PosterGen            poster.PosterGenerator
+	PosterGenFn          func() poster.PosterGenerator
 	AllowedDirs          []string
-	RequestTimeoutFn     func() time.Duration
+	AllowedDirsFn        func() []string
+	SecurityCfg          *core.SecurityNarrowConfig
+	SecurityCfgFn        func() *core.SecurityNarrowConfig
 	BeginOfflineEvidence func(context.Context, bool) (context.Context, func(), error)
 }
 
@@ -55,15 +58,29 @@ func WithAllowedDirs(dirs []string) MovieDepsOption {
 	return func(d *MovieDeps) { d.AllowedDirs = dirs }
 }
 
+// WithAllowedDirsFn sets a live getter for allowed directories so config reloads take effect immediately.
+func WithAllowedDirsFn(fn func() []string) MovieDepsOption {
+	return func(d *MovieDeps) { d.AllowedDirsFn = fn }
+}
+
+// WithSecurityConfig sets the full security configuration for NFO path validation.
+func WithSecurityConfig(cfg *core.SecurityNarrowConfig) MovieDepsOption {
+	return func(d *MovieDeps) { d.SecurityCfg = cfg }
+}
+
+// WithSecurityConfigFn sets a live getter for the full security configuration so config reloads take effect immediately.
+func WithSecurityConfigFn(fn func() *core.SecurityNarrowConfig) MovieDepsOption {
+	return func(d *MovieDeps) { d.SecurityCfgFn = fn }
+}
+
 // WithPosterGen sets the poster generator for temp poster creation during scrape/rescrape.
 func WithPosterGen(pg poster.PosterGenerator) MovieDepsOption {
 	return func(d *MovieDeps) { d.PosterGen = pg }
 }
 
-// WithRequestTimeoutFn sets a getter that returns the live request timeout,
-// so config reloads are reflected without re-registering routes.
-func WithRequestTimeoutFn(fn func() time.Duration) MovieDepsOption {
-	return func(d *MovieDeps) { d.RequestTimeoutFn = fn }
+// WithPosterGenFn sets a live getter for the poster generator so config reloads take effect immediately.
+func WithPosterGenFn(fn func() poster.PosterGenerator) MovieDepsOption {
+	return func(d *MovieDeps) { d.PosterGenFn = fn }
 }
 
 // getWorkflow returns a workflow instance or nil if unavailable.
@@ -74,9 +91,32 @@ func (d MovieDeps) getWorkflow() workflow.WorkflowInterface {
 	return d.WorkflowFn()
 }
 
-// getAllowedDirs returns the configured allowed directories.
 func (d MovieDeps) getAllowedDirs() []string {
+	if d.AllowedDirsFn != nil {
+		return d.AllowedDirsFn()
+	}
 	return d.AllowedDirs
+}
+
+func (d MovieDeps) getSecurityConfig() *core.SecurityNarrowConfig {
+	if d.SecurityCfgFn != nil {
+		if cfg := d.SecurityCfgFn(); cfg != nil {
+			return cfg
+		}
+	}
+	if d.SecurityCfg != nil {
+		return d.SecurityCfg
+	}
+	return &core.SecurityNarrowConfig{
+		AllowedDirectories: d.getAllowedDirs(),
+	}
+}
+
+func (d MovieDeps) getPosterGen() poster.PosterGenerator {
+	if d.PosterGenFn != nil {
+		return d.PosterGenFn()
+	}
+	return d.PosterGen
 }
 
 // FindByID returns a movie by ID.

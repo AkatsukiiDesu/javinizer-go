@@ -36,7 +36,7 @@ func rescrapeBatchMovie(rt *core.APIRuntime) gin.HandlerFunc {
 		resultID := c.Param("resultId")
 
 		var req contracts.BatchRescrapeRequest
-		if err := c.ShouldBindJSON(&req); err != nil {
+		if err := bindSingleJSON(c, &req); err != nil {
 			c.JSON(http.StatusBadRequest, contracts.ErrorResponse{Error: err.Error()})
 			return
 		}
@@ -53,60 +53,33 @@ func rescrapeBatchMovie(rt *core.APIRuntime) gin.HandlerFunc {
 			return
 		}
 
-		// Admit before the legacy lookup so a known-deleted job returns 410,
-		// not 404. The lease excludes deletion and phase starts, but a pending
-		// job can still be cancelled before the later status check.
-		_, lease, aErr := rt.Deps().GetJobStore().AcquireRescrapeAccess(c.Param("id"))
-		if aErr != nil {
-			switch {
-			case errors.Is(aErr, worker.ErrJobGone):
-				writeRescrapeUnavailable(c, "", true)
-			case errors.Is(aErr, worker.ErrJobNotFound):
-				writeErrorResponse(c, http.StatusNotFound, true, jobNotFoundMessage)
-			default:
-				status := models.JobStatusPending
-				var busy *worker.EditPhaseBusyError
-				if errors.As(aErr, &busy) {
-					status = busy.Status
-				}
-				writeRescrapeUnavailable(c, status, false)
-			}
+		ctrlJob, lease, ok := acquireRescrapeJob(c, rt.Deps().GetJobStore(), c.Param("id"), true)
+		if !ok {
 			return
 		}
 		defer lease()
 
-		// One snapshot so the batch config defaults (prepareBatchRequest), the
-		// workflow factory, and the batch job factory all see the same reload
-		// epoch (issue #44).
-		snap := rt.Snapshot()
-
-		job, err := prepareBatchRequest(snap, c, withSkipRunningCheck())
-		if err != nil {
+		snap, snapErr := snapshotForJob(c.Request.Context(), rt, ctrlJob)
+		if snapErr != nil {
+			core.RespondInternalError(c, snapErr)
 			return
 		}
 
 		logging.Infof("Batch rescrape request for job %s, result %s: scrapers=%v, manual_input=%s, force=%v",
-			job.GetID(), resultID, req.SelectedScrapers, scrape.RedactURLQuery(req.ManualSearchInput), req.Force)
+			ctrlJob.GetID(), resultID, req.SelectedScrapers, scrape.RedactURLQuery(req.ManualSearchInput), req.Force)
 
-		// Resolve result by resultID to get movieID and filePath
-		result, filePath, found := job.GetFileResultByResultID(resultID)
+		result, filePath, found := ctrlJob.GetFileResultByResultID(resultID)
 		if !found {
 			c.JSON(http.StatusNotFound, contracts.ErrorResponse{Error: fmt.Sprintf("Result %s not found in job", resultID)})
 			return
 		}
 
-		// Use the current authoritative movie ID from the typed Movie result
-		// (matching result_read_store.GetCurrentMovieID), falling back to the
-		// original match ID only when the result movie is absent. This ensures
-		// edits/prior rescrapes that selected a different movie use the current
-		// selection rather than the stale match ID.
 		movieID := result.FileMatchInfo.MovieID
 		if result.Movie != nil && result.Movie.ID != "" {
 			movieID = result.Movie.ID
 		}
 
-		// Additional status check for rescrape-specific allowed states.
-		statusSnap := job.GetStatus()
+		statusSnap := ctrlJob.GetStatus()
 		if rescrapeNotAllowed(statusSnap) {
 			writeRescrapeUnavailable(c, statusSnap.Status, statusSnap.IsDeleted)
 			return
@@ -123,22 +96,19 @@ func rescrapeBatchMovie(rt *core.APIRuntime) gin.HandlerFunc {
 			return
 		}
 
-		// Delegate to orchestrator for resolve→construct→execute pipeline.
-		factory := snap.BatchJobFactory()
-		if factory == nil {
+		if snap.BatchJobFactory() == nil {
 			c.JSON(http.StatusServiceUnavailable, contracts.ErrorResponse{Error: factoryUnavailableMessage})
 			return
 		}
 		orch := NewRescrapeOrchestrator(RescrapeDeps{
 			JobStore:  rt.Deps().GetJobStore(),
 			WfFactory: &apiWorkflowFactory{snap: snap},
-			Factory:   factory,
 			Persist:   rt.Deps().GetJobStore(),
-			Broadcast: nil, // no progress broadcast for single rescrape
+			Broadcast: nil,
 			ServerCtx: rt.ServerCtx(),
 		})
 
-		rescrapeResult, err := orch.Rescrape(scrapeCtx, job.GetID(), movieID, filePath, &req)
+		rescrapeResult, err := orch.Rescrape(scrapeCtx, ctrlJob.GetID(), movieID, filePath, &req)
 		if err != nil {
 			writeRescrapeOpError(c, err)
 			return
@@ -161,7 +131,7 @@ func rescrapeBatchMovie(rt *core.APIRuntime) gin.HandlerFunc {
 		}
 
 		logging.Infof("[Rescrape] Verified update for job %s, result %s (movieID=%s): status=%s",
-			job.GetID(), resultID, movieID, rr.Status)
+			ctrlJob.GetID(), resultID, movieID, rr.Status)
 
 		// audit F-R15-1: the outcome carries the post-commit revision landed
 		// inside the keyed section — no re-acquisition needed, no racer echo.
@@ -193,6 +163,27 @@ func writeRescrapeOpError(c *gin.Context, err error) {
 
 // writeRescrapeUnavailable keeps admission and the later status check on the
 // same response contract for deleted and conflicting jobs.
+func acquireRescrapeJob(c *gin.Context, jobStore worker.JobStoreInterface, jobID string, notFoundSkipped bool) (worker.ControlledJob, func(), bool) {
+	ctrlJob, lease, err := jobStore.AcquireRescrapeAccess(jobID)
+	if err == nil {
+		return ctrlJob, lease, true
+	}
+	switch {
+	case errors.Is(err, worker.ErrJobGone):
+		writeRescrapeUnavailable(c, "", true)
+	case errors.Is(err, worker.ErrJobNotFound):
+		writeErrorResponse(c, http.StatusNotFound, notFoundSkipped, jobNotFoundMessage)
+	default:
+		status := models.JobStatusPending
+		var busy *worker.EditPhaseBusyError
+		if errors.As(err, &busy) {
+			status = busy.Status
+		}
+		writeRescrapeUnavailable(c, status, false)
+	}
+	return nil, nil, false
+}
+
 func writeRescrapeUnavailable(c *gin.Context, status models.JobStatus, deleted bool) {
 	if deleted {
 		writeErrorResponse(c, http.StatusGone, true, "Job has been deleted")

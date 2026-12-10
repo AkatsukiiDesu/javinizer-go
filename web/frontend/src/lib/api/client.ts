@@ -1,11 +1,5 @@
-import {
-	BaseClient,
-	AuthClient,
-	SystemClient,
-	getAPIBaseURL,
-	type RequestOptions,
-} from './clients/common';
-import type { DesktopUpgradeRequest, DesktopUpgradeResponse } from './types';
+import { AuthClient, SystemClient, getAPIBaseURL, type RequestOptions } from './clients/common';
+import type { DesktopUpgradeRequest } from './types';
 import { JobClient, FileClient, ScraperClient } from './clients/jobs';
 import { ActressClient } from './clients/actress';
 import { ReplacementClient } from './clients/replacement';
@@ -13,6 +7,8 @@ import { HistoryClient, JobsClient, EventsClient } from './clients/history';
 import { ConfigClient } from './clients/config';
 import { R18DevClient } from './clients/r18dev';
 import { ActressNameSyncClient } from './clients/actress-name-sync';
+import { ProfileClient } from './clients/profiles';
+import { TokenClient } from './clients/tokens';
 
 /**
  * APIClient composes domain-scoped sub-clients for all API endpoints.
@@ -34,8 +30,6 @@ import { ActressNameSyncClient } from './clients/actress-name-sync';
  * preserving backward compatibility for existing consumers.
  */
 class APIClient {
-	private inner: BaseClient;
-
 	// Domain sub-clients
 	readonly auth: AuthClient;
 	readonly system: SystemClient;
@@ -50,10 +44,11 @@ class APIClient {
 	readonly config: ConfigClient;
 	readonly r18dev: R18DevClient;
 	readonly actressNameSync: ActressNameSyncClient;
+	readonly profiles: ProfileClient;
+	readonly tokens: TokenClient;
 
 	constructor(baseURL?: string) {
 		const url = baseURL ?? getAPIBaseURL();
-		this.inner = new BaseClient(url);
 
 		// Initialize domain sub-clients
 		this.auth = new AuthClient(url);
@@ -69,11 +64,13 @@ class APIClient {
 		this.config = new ConfigClient(url);
 		this.r18dev = new R18DevClient(url);
 		this.actressNameSync = new ActressNameSyncClient(url);
+		this.profiles = new ProfileClient(url);
+		this.tokens = new TokenClient(url);
 	}
 
-	// Shared request method — delegates to BaseClient
+	// Shared request method — delegates to SystemClient (which extends BaseClient)
 	public async request<T>(endpoint: string, options?: RequestInit): Promise<T> {
-		return this.inner.request<T>(endpoint, options);
+		return this.system.request<T>(endpoint, options);
 	}
 
 	// --- Backward-compatible facade methods ---
@@ -114,12 +111,8 @@ class APIClient {
 		return this.system.checkVersion();
 	}
 
-	// Desktop self-upgrade (desktop builds only; 404 otherwise).
 	async upgradeDesktop(request: DesktopUpgradeRequest) {
-		return this.request<DesktopUpgradeResponse>('/api/v1/desktop/upgrade', {
-			method: 'POST',
-			body: JSON.stringify(request),
-		});
+		return this.system.upgradeDesktop(request);
 	}
 
 	// File operations
@@ -129,6 +122,11 @@ class APIClient {
 	async browse(request: Parameters<FileClient['browse']>[0], options?: RequestOptions) {
 		return this.files.browse(request, options);
 	}
+
+	getThumbnailURL(path: string, size: number, modTime?: string) {
+		return this.files.getThumbnailURL(path, size, modTime);
+	}
+
 	async autocompletePath(request: Parameters<FileClient['autocompletePath']>[0]) {
 		return this.files.autocompletePath(request);
 	}
@@ -148,6 +146,9 @@ class APIClient {
 	}
 	async listBatchJobs() {
 		return this.jobs.listBatchJobs();
+	}
+	async updateBatchJobProfile(jobId: string, profileId: string | null) {
+		return this.jobs.updateBatchJobProfile(jobId, profileId);
 	}
 	async updateBatchMovie(
 		jobId: string,
@@ -228,11 +229,11 @@ class APIClient {
 	}
 
 	// Scrapers & movies
-	async getAvailableScrapers() {
-		return this.scrapers.getAvailableScrapers();
+	async getAvailableScrapers(profileId?: string | null) {
+		return this.scrapers.getAvailableScrapers(profileId);
 	}
-	async getScrapers() {
-		return this.scrapers.getScrapers();
+	async getScrapers(profileId?: string | null) {
+		return this.scrapers.getScrapers(profileId);
 	}
 	async rescrapeMovie(id: string, req: Parameters<ScraperClient['rescrapeMovie']>[1]) {
 		return this.scrapers.rescrapeMovie(id, req);
@@ -422,6 +423,9 @@ class APIClient {
 	async getConfig() {
 		return this.config.getConfig();
 	}
+	async updateConfig(payload: Parameters<ConfigClient['updateConfig']>[0]) {
+		return this.config.updateConfig(payload);
+	}
 	async testProxy(request: Parameters<ConfigClient['testProxy']>[0]) {
 		return this.config.testProxy(request);
 	}
@@ -433,6 +437,41 @@ class APIClient {
 	}
 	async updateSecurityConfig(request: Parameters<ConfigClient['updateSecurityConfig']>[0]) {
 		return this.config.updateSecurityConfig(request);
+	}
+
+	async listTokens() {
+		return this.tokens.listTokens();
+	}
+	async createToken(name?: string) {
+		return this.tokens.createToken(name);
+	}
+	async revokeToken(id: string) {
+		return this.tokens.revokeToken(id);
+	}
+	async regenerateToken(id: string) {
+		return this.tokens.regenerateToken(id);
+	}
+
+	async listProfiles(options?: RequestOptions) {
+		return this.profiles.listProfiles(options);
+	}
+	async getProfile(id: string, effective?: boolean, options?: RequestOptions) {
+		return this.profiles.getProfile(id, effective, options);
+	}
+	async createProfile(request: Parameters<ProfileClient['createProfile']>[0]) {
+		return this.profiles.createProfile(request);
+	}
+	async updateProfile(id: string, request: Parameters<ProfileClient['updateProfile']>[1]) {
+		return this.profiles.updateProfile(id, request);
+	}
+	async deleteProfile(id: string) {
+		return this.profiles.deleteProfile(id);
+	}
+	async exportProfile(id: string) {
+		return this.profiles.exportProfile(id);
+	}
+	async importProfile(input: Parameters<ProfileClient['importProfile']>[0]) {
+		return this.profiles.importProfile(input);
 	}
 }
 

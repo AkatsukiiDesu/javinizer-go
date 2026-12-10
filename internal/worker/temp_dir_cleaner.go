@@ -2,8 +2,6 @@ package worker
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -159,12 +157,11 @@ func (c *TempDirCleaner) CleanJobTempDir(id string) {
 		logging.Warnf("DeleteJob: refusing to clean temp poster dir with invalid job ID: %v", err)
 		return
 	}
-	tempPosterDir := filepath.Join(c.tempDir, "posters", id)
 	if c.fs != nil {
-		if err := fsutil.AferoRemoveAll(c.fs, tempPosterDir); err != nil {
+		if err := poster.CleanJobTempDir(c.fs, c.tempDir, id); err != nil {
 			logging.Warnf("Failed to clean up temp posters for job %s: %v", id, err)
 		} else {
-			logging.Debugf("[Job %s] Cleaned up temporary poster directory: %s", id, tempPosterDir)
+			logging.Debugf("[Job %s] Cleaned up temporary poster directory: %s", id, poster.TempPosterDir(c.tempDir, id))
 		}
 	}
 }
@@ -234,60 +231,6 @@ func ClearMissingTempPosters(fs afero.Fs, tempDir, jobID string, results map[str
 	}
 }
 
-// rekeyWitness is the recovery record for a whole-movie rekey's poster-pair
-// relocation (POSTER-WRITE-HARDENING codex r40 P2): the rekey path renames
-// the pair BEFORE the state commit (a failed relocation must leave no DB
-// mutation, and a failed commit rolls the renames back), so a crash in that
-// window leaves files at the NEW identity while the durable row still
-// references the old one. The witness names both identities.
-const rekeyWitnessPrefix = ".rekey-"
-
-// promoteWitness is the recovery record for a staged poster promotion that
-// crashed post-promote/pre-commit (codex r48 P2) — canonical holds
-// uncommitted NEW bytes, the pre-promotion pair is parked as <name>.bak,
-// and the durable row still holds the OLD poster source.
-//
-// Wire contract with internal/api/batch (movie_edit_poster_pair.go); the
-// filename encodes nothing trusted — PosterID comes from the content.
-const promoteWitnessPrefix = ".promote-"
-
-type promoteWitness struct {
-	PosterID     string            `json:"poster_id"`
-	URL          string            `json:"url"`
-	ResultID     string            `json:"result_id"`
-	PrevRevision uint64            `json:"prev_revision"`
-	OldSHA       map[string]string `json:"old_sha,omitempty"`
-}
-
-// cropWitness is the crash-recovery record for the staged manual-crop flow
-// (codex r51 P2/durability): staged crop bytes never touch canonical until
-// the state commit lands.
-const cropWitnessPrefix = ".crop-"
-
-// evictWitnessPrefix names the crash-recovery record for a committed patch's
-// stale-poster eviction (codex cloud P2): complete-on-restart, no arbitration
-// needed (the DURABLE row already names the new source).
-const evictWitnessPrefix = ".evict-"
-
-type cropWitness struct {
-	PosterID     string `json:"poster_id"`
-	ResultID     string `json:"result_id"`
-	StageID      string `json:"stage_id"`
-	CroppedURL   string `json:"cropped_url"`
-	PrevRevision uint64 `json:"prev_revision"`
-}
-
-type rekeyWitness struct {
-	OldID        string `json:"old_id"`
-	NewID        string `json:"new_id"`
-	PrevRevision uint64 `json:"prev_revision"`
-	// ResultID pins the transitioning result so arbitration can scope the
-	// OLD-ID presence gate to THIS family (audit F-R7-1): a sibling family
-	// legitimately sharing the canonical Movie.ID must not flip "committed"
-	// detection to false forever. Empty ⇒ legacy global scan.
-	ResultID string `json:"result_id,omitempty"`
-}
-
 // ReconcileRekeyWitnesses repairs relocation witnesses left behind by a crash
 // (or a partially-failed rollback). For each witness the DURABLE job row is
 // the arbiter: when the committed results already reference the new ID the
@@ -345,7 +288,7 @@ func (c *TempDirCleaner) ReconcileRekeyWitnesses(ctx context.Context) (int, erro
 				logging.Warnf("rekey witness %s unreadable/corrupt — left in place", wpath)
 				continue
 			}
-			if !witnessLegBasename(w.OldID) || !witnessLegBasename(w.NewID) {
+			if !poster.IsSafePosterFileID(w.OldID) || !poster.IsSafePosterFileID(w.NewID) {
 				logging.Warnf("rekey witness %s carries unsafe id fields — left in place", wpath)
 				continue
 			}
@@ -462,46 +405,6 @@ func arbitrateResults(job *models.Job) (map[string]*resultstore.MovieResult, boo
 	return snap.Results, true
 }
 
-// hexLowerHexTail reports whether a marker name ends in ".<lowhex>.<lowhex>"
-// — the anchored shape every in-flight marker carries (audit F-R20-2).
-// witnessLegBasename gates every witness-carried ID before it enters a
-// filepath.Join: a hostile or corrupt witness must never steer reconcile-time
-// Rename/Remove outside the job poster dir (local codex review P1).
-func witnessLegBasename(s string) bool {
-	return s != "" && s != "." && s != ".." && filepath.Base(s) == s &&
-		!strings.ContainsAny(s, "/\\")
-}
-
-func hexLowerHexTail(s string) bool {
-	i1 := strings.LastIndexByte(s, '.')
-	if i1 < 2 || i1 == len(s)-1 {
-		return false
-	}
-	i0 := strings.LastIndexByte(s[:i1], '.')
-	if i0 < 1 {
-		return false
-	}
-	return isHexLowerRun(s[i0+1:i1]) && isHexLowerRun(s[i1+1:])
-}
-
-func isHexLowerRun(s string) bool {
-	if s == "" {
-		return false
-	}
-	for _, ch := range s {
-		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
-			return false
-		}
-	}
-	return true
-}
-
-// markerAnchored is true iff name carries the inflight sentinel's anchored
-// shape: ".inflight-" + escaped ID + "." + <lowhex>.<lowhex> nonce.
-func markerAnchored(name string) bool {
-	return strings.HasPrefix(name, ".inflight-") && hexLowerHexTail(name)
-}
-
 // reconcileParkedPosterBackups re-homes .rsbak.*/.dlbak legs a crash or
 // panic stranded (audit F-R4-5): parked bytes are the ONLY copy of the
 // committed pair in that window. Runs AFTER witness arbitration (F-R5-2) and
@@ -513,34 +416,30 @@ func (c *TempDirCleaner) reconcileParkedPosterBackups(ctx context.Context, jobID
 	if err != nil {
 		return 0
 	}
-	// Witness belt (F-R5-2): unresolved witness ⇒ arbitrators own the poster.
 	witnessed := map[string]struct{}{}
+	addWitnessed := func(id string) {
+		if k := strings.ToLower(strings.TrimSpace(id)); k != "" {
+			witnessed[k] = struct{}{}
+		}
+	}
 	for _, e := range entries {
 		name := e.Name()
 		switch {
 		case strings.HasPrefix(name, promoteWitnessPrefix) && strings.HasSuffix(name, ".json"):
 			base := strings.TrimSuffix(strings.TrimPrefix(name, promoteWitnessPrefix), ".json")
 			if id, uerr := url.PathUnescape(base); uerr == nil {
-				witnessed[id] = struct{}{}
+				addWitnessed(id)
 			} else {
-				witnessed[base] = struct{}{}
+				addWitnessed(base)
 			}
 		case strings.HasPrefix(name, rekeyWitnessPrefix) && strings.HasSuffix(name, ".json"):
-			// audit F-R6-1: rekey witnesses are CONTENT-matched at BOTH legs —
-			// a filename-OLD-only belt would let a parked NEW-side leg be
-			// swept/restored under an unresolved relocation. Corrupt content
-			// falls back to the filename-derived OLD id (legacy parity).
 			rawBase := strings.TrimSuffix(strings.TrimPrefix(name, rekeyWitnessPrefix), ".json")
-			witnessed[rawBase] = struct{}{}
+			addWitnessed(rawBase)
 			if data, rerr := afero.ReadFile(c.fs, filepath.Join(dir, name)); rerr == nil {
 				var w rekeyWitness
 				if json.Unmarshal(data, &w) == nil {
-					if w.OldID != "" {
-						witnessed[w.OldID] = struct{}{}
-					}
-					if w.NewID != "" {
-						witnessed[w.NewID] = struct{}{}
-					}
+					addWitnessed(w.OldID)
+					addWitnessed(w.NewID)
 				}
 			}
 		case strings.HasPrefix(name, cropWitnessPrefix) && strings.HasSuffix(name, ".json"):
@@ -549,8 +448,21 @@ func (c *TempDirCleaner) reconcileParkedPosterBackups(ctx context.Context, jobID
 				continue
 			}
 			var cw cropWitness
-			if json.Unmarshal(data, &cw) == nil && cw.PosterID != "" {
-				witnessed[cw.PosterID] = struct{}{}
+			if json.Unmarshal(data, &cw) == nil {
+				addWitnessed(cw.PosterID)
+			}
+		case strings.HasPrefix(name, evictWitnessPrefix) && strings.HasSuffix(name, ".json"):
+			base := strings.TrimSuffix(strings.TrimPrefix(name, evictWitnessPrefix), ".json")
+			if id, uerr := url.PathUnescape(base); uerr == nil {
+				addWitnessed(id)
+			} else {
+				addWitnessed(base)
+			}
+			if data, rerr := afero.ReadFile(c.fs, filepath.Join(dir, name)); rerr == nil {
+				var ew evictWitness
+				if json.Unmarshal(data, &ew) == nil {
+					addWitnessed(ew.OldID)
+				}
 			}
 		}
 	}
@@ -613,10 +525,14 @@ func (c *TempDirCleaner) reconcileParkedPosterBackups(ctx context.Context, jobID
 			continue // tokens sweep at finalization once no base-parking legs pend
 		}
 		switch {
-		case strings.HasPrefix(name, promoteWitnessPrefix) || strings.HasPrefix(name, rekeyWitnessPrefix) || strings.HasPrefix(name, cropWitnessPrefix):
+		case strings.HasPrefix(name, promoteWitnessPrefix) || strings.HasPrefix(name, rekeyWitnessPrefix) || strings.HasPrefix(name, cropWitnessPrefix) || strings.HasPrefix(name, evictWitnessPrefix):
 			continue // witness files are never parked backups (F-R5-3 belt)
 		case strings.HasSuffix(name, ".dlbak"):
-			canon = strings.TrimSuffix(name, ".dlbak") // legacy + manager park
+			var ok bool
+			canon, ok = parseDLBakCanonical(name)
+			if !ok {
+				continue
+			}
 		default:
 			// codex cloud P2: ONLY jpg-adjacent ".rsbak." names are parked
 			// legs — anything with the token deeper in the name (e.g. inside a
@@ -635,7 +551,7 @@ func (c *TempDirCleaner) reconcileParkedPosterBackups(ctx context.Context, jobID
 		default:
 			base = strings.TrimSuffix(base, jpgExtension)
 		}
-		if _, fenced := witnessed[base]; fenced {
+		if _, fenced := witnessed[strings.ToLower(strings.TrimSpace(base))]; fenced {
 			continue // arbitrators own this poster (F-R5-2)
 		}
 		if rsbakNonce != "" {
@@ -684,7 +600,7 @@ func (c *TempDirCleaner) reconcileParkedPosterBackups(ctx context.Context, jobID
 		for _, e2 := range entries2 {
 			n2 := e2.Name()
 			idx := strings.LastIndex(n2, ".rsbak.")
-			if idx < 0 || !isBackupNonce(n2[idx+len(".rsbak."):]) {
+			if idx < 0 || !poster.IsBackupNonce(n2[idx+len(".rsbak."):]) {
 				continue
 			}
 			remaining[n2[idx+len(".rsbak."):]] = true
@@ -893,11 +809,11 @@ func (c *TempDirCleaner) arbitrateParkedRescrapeBackups(ctx context.Context, job
 						if wantSHA == "" {
 							continue
 						}
-						switch shaContentHex(canonData) == wantSHA {
+						switch poster.SHA256Hex(canonData) == wantSHA {
 						case true:
 							matchedCanon = true
 						}
-						if shaContentHex(bakData) == wantSHA {
+						if poster.SHA256Hex(bakData) == wantSHA {
 							matchedBak = true
 						}
 					}
@@ -951,11 +867,41 @@ func (c *TempDirCleaner) arbitrateParkedRescrapeBackups(ctx context.Context, job
 // means a poster id containing the token (codex cloud P2 @541).
 func isParkedBackupName(name string) bool {
 	i := strings.LastIndex(name, ".rsbak.")
-	if i < 0 || !isBackupNonce(name[i+len(".rsbak."):]) {
+	if i < 0 || !poster.IsBackupNonce(name[i+len(".rsbak."):]) {
 		return false
 	}
 	pre := name[:i]
 	return strings.HasSuffix(pre, fullImageSuffix) || strings.HasSuffix(pre, jpgExtension)
+}
+
+func parseDLBakCanonical(name string) (string, bool) {
+	trimmed := strings.TrimSuffix(name, ".dlbak")
+	if idx := strings.LastIndex(trimmed, jpgExtension+"."); idx >= 0 {
+		tag := trimmed[idx+len(jpgExtension)+1:]
+		if isStagedDLBakTag(tag) {
+			return trimmed[:idx+len(jpgExtension)], true
+		}
+	}
+	if strings.HasSuffix(trimmed, jpgExtension) {
+		return trimmed, true
+	}
+	return "", false
+}
+
+func isStagedDLBakTag(tag string) bool {
+	dash := strings.IndexByte(tag, '-')
+	if dash <= 0 || dash >= len(tag)-1 {
+		return false
+	}
+	for i := 0; i < len(tag); i++ {
+		if i == dash {
+			continue
+		}
+		if tag[i] < '0' || tag[i] > '9' {
+			return false
+		}
+	}
+	return true
 } // commitToken couples an op-attributed commit payload with its filename parts.
 type commitToken struct {
 	name  string
@@ -969,7 +915,7 @@ const commitWitnessPrefix = ".commit-"
 // commitAnchored mirrors markerAnchored for the ".commit-" lane: prefix plus
 // the hex.hex nonce tail — never a parked-leg interpretation.
 func commitAnchored(name string) bool {
-	return strings.HasPrefix(name, commitWitnessPrefix) && hexLowerHexTail(name)
+	return strings.HasPrefix(name, commitWitnessPrefix) && poster.HexLowerHexTail(name)
 }
 
 // tokenForNonce finds the commit token produced by the SAME op (nonce pair).
@@ -1040,29 +986,6 @@ func (c *TempDirCleaner) posterDurableRevision(ctx context.Context, jobID, poste
 	return best, found
 }
 
-// isBackupNonce matches the "<hex>.<hex>" park-path tail, preventing dotted
-// poster ids from misclassifying as backups (audit F-R5-3).
-func isBackupNonce(s string) bool {
-	parts := strings.Split(s, ".")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return false
-	}
-	for _, p := range parts {
-		for _, ch := range p {
-			if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-// shaContentHex hashes a poster leg for witness arbitration.
-func shaContentHex(b []byte) string {
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
-}
-
 // reconcilePromoteWitness arbitrates one .promote- witness against the
 // durable job row: the commit landed when any stored result's poster source
 // URL equals the witnessed URL (only the witness is swept then). Otherwise
@@ -1076,7 +999,7 @@ func (c *TempDirCleaner) reconcilePromoteWitness(ctx context.Context, dir, jobID
 		logging.Warnf("promote witness %s unreadable/corrupt — left in place", wpath)
 		return 0
 	}
-	if !witnessLegBasename(w.PosterID) {
+	if !poster.IsSafePosterFileID(w.PosterID) {
 		logging.Warnf("promote witness %s carries an unsafe poster id — left in place", wpath)
 		return 0
 	}
@@ -1148,7 +1071,7 @@ func (c *TempDirCleaner) reconcilePromoteWitness(ctx context.Context, dir, jobID
 						logging.Warnf("promote reconcile: read %s: %v", canon, rdErr)
 						continue
 					}
-					if shaContentHex(data) != oldSHA {
+					if poster.SHA256Hex(data) != oldSHA {
 						if rmErr := c.fs.Remove(canon); rmErr != nil {
 							clean = false
 							logging.Warnf("promote reconcile: drop uncommitted %s: %v", canon, rmErr)
@@ -1181,7 +1104,7 @@ func (c *TempDirCleaner) reconcilePromoteWitness(ctx context.Context, dir, jobID
 				logging.Warnf("promote reconcile: read %s: %v", canon, rdErr)
 				continue
 			}
-			if shaContentHex(data) != oldSHA {
+			if poster.SHA256Hex(data) != oldSHA {
 				if rmErr := c.fs.Remove(canon); rmErr != nil {
 					clean = false
 					logging.Warnf("promote reconcile: drop uncommitted %s: %v", canon, rmErr)
@@ -1221,7 +1144,7 @@ func (c *TempDirCleaner) reconcileCropWitness(ctx context.Context, dir, jobID, w
 		logging.Warnf("crop witness %s unreadable/corrupt — left in place", wpath)
 		return 0
 	}
-	if !witnessLegBasename(w.PosterID) || !witnessLegBasename(w.StageID) {
+	if !poster.IsSafePosterFileID(w.PosterID) || !poster.IsSafePosterFileID(w.StageID) {
 		logging.Warnf("crop witness %s carries unsafe id fields — left in place", wpath)
 		return 0
 	}

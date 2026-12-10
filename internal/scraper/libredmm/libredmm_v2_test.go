@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/go-resty/resty/v2"
@@ -59,26 +60,28 @@ func (rt *libredmmRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 
 // TestScrapeURLV2_Success tests ScrapeURL with mock transport
 func TestScrapeURLV2_Success(t *testing.T) {
-	payload := moviePayload{
-		NormalizedID:  "IPX-123",
-		Title:         "Test Movie Title",
-		CoverImageURL: "https://example.com/cover.jpg",
-		Date:          "2024-01-02",
-		Description:   "Test description",
-		Review:        4.5,
-		Makers:        []string{"TestMaker"},
-		Actresses:     []actressPayload{{Name: "Actress1", ImageURL: "https://example.com/actress1.jpg"}},
-		Genres:        []string{"Drama"},
-		Directors:     []string{"Director1"},
-		Labels:        []string{"Label1"},
-		URL:           "https://www.libredmm.com/movies/IPX-123",
+	payload := apiResponse{
+		Movie: &moviePayload{
+			Code:        "IPX-123",
+			BaseCode:    "IPX-123",
+			Title:       "Test Movie Title",
+			Cover:       &coverPayload{URL: "https://example.com/cover.jpg"},
+			ReleaseDate: "2024-01-02",
+			Description: "Test description",
+			Review:      &reviewPayload{Average: 4.5, Count: 10},
+			Makers:      []namedEntity{{ID: 1, Name: "TestMaker"}},
+			Actresses:   []actressPayload{{ID: 10, Name: "Actress1", ImageURL: "https://example.com/actress1.jpg"}},
+			Genres:      []namedEntity{{ID: 2, Name: "Drama"}},
+			Directors:   []namedEntity{{ID: 3, Name: "Director1"}},
+			Labels:      []namedEntity{{ID: 4, Name: "Label1"}},
+		},
 	}
 	body, _ := json.Marshal(payload)
 
 	client := resty.New()
 	client.SetTransport(&libredmmRoundTripper{
 		responses: map[string]string{
-			"https://www.libredmm.com/movies/IPX-123.json": string(body),
+			"https://www.libredmm.com/api/v1/movies/IPX-123": string(body),
 		},
 	})
 
@@ -157,10 +160,10 @@ func TestScrapeURLV2_502(t *testing.T) {
 	client := resty.New()
 	client.SetTransport(&libredmmRoundTripper{
 		responses: map[string]string{
-			"https://www.libredmm.com/movies/IPX-502.json": `{"err":"bad gateway"}`,
+			"https://www.libredmm.com/api/v1/movies/IPX-502": `{"err":"bad gateway"}`,
 		},
 		statuses: map[string]int{
-			"https://www.libredmm.com/movies/IPX-502.json": 502,
+			"https://www.libredmm.com/api/v1/movies/IPX-502": 502,
 		},
 	})
 
@@ -180,24 +183,26 @@ func TestScrapeURLV2_502(t *testing.T) {
 
 // TestSearchV2_Success tests Search with mock transport
 func TestSearchV2_Success(t *testing.T) {
-	payload := moviePayload{
-		NormalizedID:  "IPX-123",
-		Title:         "Test Movie Title",
-		CoverImageURL: "https://example.com/cover.jpg",
-		Date:          "2024-01-02",
-		Description:   "Test description",
-		Review:        4.5,
-		Makers:        []string{"TestMaker"},
-		Actresses:     []actressPayload{{Name: "Actress1"}},
-		Genres:        []string{"Drama"},
-		URL:           "https://www.libredmm.com/movies/IPX-123",
+	payload := apiResponse{
+		Movie: &moviePayload{
+			Code:        "IPX-123",
+			BaseCode:    "IPX-123",
+			Title:       "Test Movie Title",
+			Cover:       &coverPayload{URL: "https://example.com/cover.jpg"},
+			ReleaseDate: "2024-01-02",
+			Description: "Test description",
+			Review:      &reviewPayload{Average: 4.5, Count: 5},
+			Makers:      []namedEntity{{ID: 1, Name: "TestMaker"}},
+			Actresses:   []actressPayload{{Name: "Actress1"}},
+			Genres:      []namedEntity{{ID: 2, Name: "Drama"}},
+		},
 	}
 	body, _ := json.Marshal(payload)
 
 	client := resty.New()
 	client.SetTransport(&libredmmRoundTripper{
 		responses: map[string]string{
-			"https://www.libredmm.com/search?q=IPX-123&format=json": string(body),
+			"https://www.libredmm.com/api/v1/movies/IPX-123": string(body),
 		},
 	})
 
@@ -256,13 +261,13 @@ func TestSearchV2_404(t *testing.T) {
 
 // TestFetchMovieJSONCtxV2_Success tests fetchMovieJSONCtx
 func TestFetchMovieJSONCtxV2_Success(t *testing.T) {
-	payload := moviePayload{NormalizedID: "IPX-123", Title: "Test"}
+	payload := apiResponse{Movie: &moviePayload{Code: "IPX-123", BaseCode: "IPX-123", Title: "Test"}}
 	body, _ := json.Marshal(payload)
 
 	client := resty.New()
 	client.SetTransport(&libredmmRoundTripper{
 		responses: map[string]string{
-			"https://www.libredmm.com/movies/IPX-123.json": string(body),
+			"https://www.libredmm.com/api/v1/movies/IPX-123": string(body),
 		},
 	})
 
@@ -274,10 +279,11 @@ func TestFetchMovieJSONCtxV2_Success(t *testing.T) {
 		settings:    models.ScraperSettings{Enabled: true},
 	}
 
-	p, _, status, err := scraper.fetchMovieJSONCtx(context.Background(), "https://www.libredmm.com/movies/IPX-123.json")
+	p, _, status, _, err := scraper.fetchMovieJSONCtx(context.Background(), "https://www.libredmm.com/api/v1/movies/IPX-123")
 	require.NoError(t, err)
 	assert.Equal(t, 200, status)
-	assert.Equal(t, "IPX-123", p.NormalizedID)
+	require.NotNil(t, p.Movie)
+	assert.Equal(t, "IPX-123", p.Movie.BaseCode)
 }
 
 // TestScrapeURLV2_PayloadError tests ScrapeURL when payload has error
@@ -285,7 +291,7 @@ func TestScrapeURLV2_PayloadError(t *testing.T) {
 	client := resty.New()
 	client.SetTransport(&libredmmRoundTripper{
 		responses: map[string]string{
-			"https://www.libredmm.com/movies/IPX-ERR.json": `{"err":"movie not found"}`,
+			"https://www.libredmm.com/api/v1/movies/IPX-ERR": `{"err":"movie not found"}`,
 		},
 	})
 
@@ -372,10 +378,13 @@ func TestExtractIDFromURLV2(t *testing.T) {
 // TestFilterPlaceholderScreenshotsCtxV2 tests filterPlaceholderScreenshotsCtx
 func TestFilterPlaceholderScreenshotsCtxV2(t *testing.T) {
 	urls := []string{"https://example.com/shot1.jpg", "https://example.com/shot2.jpg"}
+	var mu sync.Mutex // screenshots are checked concurrently
 	var requests []string
 	client := resty.New().SetTransport(roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		assert.Equal(t, http.MethodHead, req.Method)
+		mu.Lock()
 		requests = append(requests, req.URL.String())
+		mu.Unlock()
 		return nil, fmt.Errorf("synthetic image service failure")
 	}))
 	scraper := &scraper{
@@ -387,7 +396,7 @@ func TestFilterPlaceholderScreenshotsCtxV2(t *testing.T) {
 	}
 	result := &models.ScraperResult{ScreenshotURL: append([]string(nil), urls...)}
 	scraper.filterPlaceholderScreenshotsCtx(context.Background(), result)
-	assert.Equal(t, urls, requests)
+	assert.ElementsMatch(t, urls, requests)
 	assert.Equal(t, urls, result.ScreenshotURL, "probe failures must preserve screenshots")
 }
 
@@ -399,8 +408,8 @@ func TestNormalizeMovieURLV2(t *testing.T) {
 		expectOK  bool
 		expectURL string
 	}{
-		{"libredmm movies URL", "https://www.libredmm.com/movies/IPX-123", true, "https://www.libredmm.com/movies/IPX-123.json"},
-		{"libredmm movies URL with json", "https://www.libredmm.com/movies/IPX-123.json", true, "https://www.libredmm.com/movies/IPX-123.json"},
+		{"libredmm movies URL", "https://www.libredmm.com/movies/IPX-123", true, "https://www.libredmm.com/api/v1/movies/IPX-123"},
+		{"libredmm movies URL with json", "https://www.libredmm.com/movies/IPX-123.json", true, "https://www.libredmm.com/api/v1/movies/IPX-123"},
 		{"other site", "https://example.com/movies/IPX-123", false, ""},
 		{"not a URL", "IPX-123", false, ""},
 	}
@@ -442,10 +451,10 @@ func TestScrapeURLV2_202Processing(t *testing.T) {
 	client := resty.New()
 	client.SetTransport(&libredmmRoundTripper{
 		responses: map[string]string{
-			"https://www.libredmm.com/movies/IPX-202.json": `{"err":"processing"}`,
+			"https://www.libredmm.com/api/v1/movies/IPX-202": `{"err":"processing"}`,
 		},
 		statuses: map[string]int{
-			"https://www.libredmm.com/movies/IPX-202.json": 202,
+			"https://www.libredmm.com/api/v1/movies/IPX-202": 202,
 		},
 	})
 

@@ -25,10 +25,9 @@ import (
 //
 // movieRepo may be nil (for newBatchJob, the caller sets it later via
 // JobStore.createJob; for reconstructed jobs it comes from JobStore).
-// When non-nil, it is set on job.deps.MovieRepo so that jobEditorImpl
-// (created via getAdapters/buildAdapters) can persist movie edits to the
-// database. Without this, reconstructed jobs have nil MovieRepo and
-// UpdateMovie() silently skips DB persistence.
+// When non-nil, it is set on job.deps.MovieRepo so that job.posterEditor
+// can persist movie edits to the database. Without this, reconstructed jobs
+// have nil MovieRepo and UpdateMovie() silently skips DB persistence.
 func wireJobDeps(job *BatchJob, movieRepo database.MovieRepositoryInterface, actressRepo database.ActressRepositoryInterface, historyRepo database.HistoryRepositoryInterface, persistFn func() error) {
 	job.attachLifecycleCallback()
 	if job.editLocks == nil {
@@ -37,8 +36,6 @@ func wireJobDeps(job *BatchJob, movieRepo database.MovieRepositoryInterface, act
 	if job.admission == nil {
 		job.admission = newAdmissionBarrier()
 	}
-	job.posterEditor = NewPosterEditor(job.results, job.results, movieRepo)
-	job.controller = newJobController(job)
 	if movieRepo != nil {
 		job.deps.MovieRepo = movieRepo
 	}
@@ -51,6 +48,12 @@ func wireJobDeps(job *BatchJob, movieRepo database.MovieRepositoryInterface, act
 	if persistFn != nil {
 		job.deps.PersistFn = persistFn
 	}
+	job.posterEditor = NewPosterEditor(job.results, movieRepo)
+	job.posterEditor.attachEnv(&posterEditEnv{
+		lifecycle:   job.lifecycle,
+		actressRepo: job.deps.ActressRepo,
+	})
+	job.controller = newJobController(job)
 }
 
 // reconstructBatchJob reconstructs a BatchJob from a database Job model.
@@ -104,6 +107,7 @@ func (s *JobStore) reconstructBatchJob(dbJob *models.Job) *BatchJob {
 		cfg: jobConfig{
 			destination: snapshot.Destination,
 			tempDir:     snapshot.TempDir,
+			profileID:   snapshot.ProfileID,
 			update:      snapshot.Update,
 			applyPlan:   applyplan.Clone(snapshot.ApplyPlan),
 		},
@@ -143,6 +147,9 @@ func (s *JobStore) reconstructBatchJob(dbJob *models.Job) *BatchJob {
 	}
 	if s.reconBatchCfg.MaxWorkers > 0 || s.reconBatchCfg.WorkerTimeout > 0 || len(s.reconBatchCfg.ScraperPriority) > 0 || s.reconBatchCfg.NFOEnabled {
 		batchJob.deps.BatchCfg = s.reconBatchCfg
+	}
+	if s.emitter != nil {
+		batchJob.deps.Emitter = s.emitter
 	}
 	batchJob.mu.Unlock()
 
@@ -293,6 +300,7 @@ func s_candidateEnvelope(job *BatchJob, overrides map[string]*resultstore.MovieR
 		FileMatchInfo:         snapshot.FileMatchInfo,
 		Destination:           snapshot.Destination,
 		TempDir:               snapshot.TempDir,
+		ProfileID:             snapshot.ProfileID,
 		OperationModeOverride: snapshot.OperationModeOverride,
 		ApplyPlan:             applyplan.Clone(snapshot.ApplyPlan),
 		StartedAt:             snapshot.StartedAt,

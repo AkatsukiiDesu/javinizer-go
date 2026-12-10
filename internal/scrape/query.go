@@ -7,13 +7,16 @@ import (
 	"net"
 	neturl "net/url"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/javinizer/javinizer-go/internal/logging"
 	"github.com/javinizer/javinizer-go/internal/models"
 	"github.com/javinizer/javinizer-go/internal/panicutil"
-	"golang.org/x/sync/errgroup"
+	"github.com/javinizer/javinizer-go/internal/scraper/image/placeholder"
 )
 
 type queryOutcome struct {
@@ -34,41 +37,58 @@ func resolveScraperNames(selectedScrapers, priorityOverride []string, cfg *Confi
 	return nil
 }
 
+// contentIDResolverName picks the first enabled scraper that is not
+// fallback_only, so resolving the ID does not spend a fallback scraper's
+// requests on titles the first round finds. With only fallback scrapers, the
+// first enabled one resolves; a disabled scraper never does unless nothing
+// else is listed.
+func (s *Scraper) contentIDResolverName(scraperNames []string) string {
+	fallback := ""
+	for _, name := range scraperNames {
+		if sc, ok := s.registry.GetInstance(name); ok && sc != nil {
+			if !sc.IsEnabled() {
+				continue
+			}
+			if cfg := sc.Config(); cfg != nil && cfg.FallbackOnly {
+				if fallback == "" {
+					fallback = name
+				}
+				continue
+			}
+		}
+		return name
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return scraperNames[0]
+}
+
 func (s *Scraper) resolveContentID(ctx context.Context, movieID string, scraperNames []string) string {
 	if len(scraperNames) == 0 {
 		return movieID
 	}
-	resolverName := scraperNames[0]
+	resolverName := s.contentIDResolverName(scraperNames)
 	resolver, exists := s.registry.GetInstance(resolverName)
 	if !exists || resolver == nil {
 		return movieID
 	}
-	// Skip content-ID resolution when the resolver scraper's circuit breaker
-	// is tripped: ResolveContentIDCtx can issue HTTP (DMM), so an unreachable
-	// host would otherwise block every file on the full client timeout even
-	// after the breaker has tripped. Using skipFailure (consuming) limits the
-	// half-open probe to one worker — concurrent workers see the re-armed
-	// trippedAt and skip. The resolver outcome is recorded so a successful
-	// probe clears the breaker (letting the query run) and a failure re-trips
-	// (query's skipFailure skips).
-	if s.breaker != nil {
-		if skip := s.breaker.skipFailure(resolverName); skip != nil {
-			return movieID
-		}
+	// ResolveContentIDCtx can issue HTTP (DMM), so a tripped breaker skips it,
+	// half-open included: otherwise every worker would block on a dead host
+	// before Search claims the probe.
+	if s.breaker != nil && s.breaker.isTripped(resolverName) {
+		return movieID
 	}
 	// Prefer the context-aware resolver so cancellation/timeouts reach the
 	// lookup (DMM's ResolveContentID can issue HTTP). Fall back to the
 	// non-context ContentIDResolver for scrapers that only implement that.
 	if r, ok := resolver.(models.ContentIDResolverCtx); ok && r != nil {
 		contentID, err := r.ResolveContentIDCtx(ctx, movieID)
-		if s.breaker != nil && ctx.Err() == nil {
-			if err == nil {
-				s.breaker.recordOutcome(resolverName, nil)
-			} else {
-				s.breaker.recordOutcome(resolverName, classifyScraperError(resolverName, err, ""))
-			}
-		}
 		if err != nil {
+			failure := classifyScraperError(resolverName, err, "")
+			if s.breaker != nil && ctx.Err() == nil && failure.Kind == models.ScraperErrorKindUnavailable {
+				s.breaker.recordOutcome(resolverName, failure)
+			}
 			logging.Debugf("[scrape] %s content-ID resolution failed: %v, using original ID", resolverName, err)
 			return movieID
 		}
@@ -91,6 +111,46 @@ func (s *Scraper) resolveContentID(ctx context.Context, movieID string, scraperN
 // Scrapers are I/O-bound (HTTP requests), so parallelism helps latency
 // without significantly increasing CPU or memory pressure.
 var maxQueryConcurrency = runtime.NumCPU()
+
+// queryWithFallback queries the scrapers without fallback_only first and the
+// fallback_only ones only when the first round returned no metadata, so a
+// fallback source costs nothing for titles the others already find. Artwork
+// from image-only scrapers does not count as metadata and is kept alongside
+// the fallback results.
+func (s *Scraper) queryWithFallback(ctx context.Context, movieID, resolvedMovieID, rawInput string, scrapers []models.Scraper, startTime time.Time) ([]*models.ScraperResult, []models.ScraperError) {
+	var primary, fallback []models.Scraper
+	for _, sc := range scrapers {
+		if cfg := sc.Config(); cfg != nil && cfg.FallbackOnly {
+			fallback = append(fallback, sc)
+		} else {
+			primary = append(primary, sc)
+		}
+	}
+
+	results, failures := s.queryAll(ctx, movieID, resolvedMovieID, rawInput, primary, startTime)
+	if len(fallback) == 0 || hasMetadataResult(results, primary) {
+		return results, failures
+	}
+	fallbackResults, fallbackFailures := s.queryAll(ctx, movieID, resolvedMovieID, rawInput, fallback, startTime)
+	return append(results, fallbackResults...), append(failures, fallbackFailures...)
+}
+
+// hasMetadataResult reports whether any result came from a scraper that
+// returns metadata rather than artwork only (one reporting ImageOnly() true).
+func hasMetadataResult(results []*models.ScraperResult, scrapers []models.Scraper) bool {
+	imageOnly := make(map[string]bool)
+	for _, sc := range scrapers {
+		if io, ok := sc.(interface{ ImageOnly() bool }); ok && io.ImageOnly() {
+			imageOnly[sc.Name()] = true
+		}
+	}
+	for _, r := range results {
+		if !imageOnly[r.Source] {
+			return true
+		}
+	}
+	return false
+}
 
 func (s *Scraper) queryAll(ctx context.Context, movieID, resolvedMovieID, rawInput string, scrapers []models.Scraper, startTime time.Time) ([]*models.ScraperResult, []models.ScraperError) {
 	if ctx == nil {
@@ -122,12 +182,6 @@ func (s *Scraper) queryAll(ctx context.Context, movieID, resolvedMovieID, rawInp
 	for i, scraper := range scrapers {
 		i, scraper := i, scraper
 		g.Go(func() error {
-			// Respect cancellation: don't start new scrapers if context is already done.
-			select {
-			case <-gCtx.Done():
-				return gCtx.Err()
-			default:
-			}
 			outcomes[i] = s.queryWithBreaker(gCtx, resolvedMovieID, rawInput, scraper)
 			return nil // errors are captured in outcomes[i].failure
 		})
@@ -141,20 +195,12 @@ func (s *Scraper) queryAll(ctx context.Context, movieID, resolvedMovieID, rawInp
 	results := make([]*models.ScraperResult, 0, len(scrapers))
 	failures := make([]models.ScraperError, 0)
 	for _, outcome := range outcomes {
-		if outcome.result != nil {
+		switch {
+		case outcome.result != nil:
 			results = append(results, outcome.result)
-			continue
-		}
-		if outcome.failure != nil {
+		case outcome.failure != nil:
 			failures = append(failures, *outcome.failure)
 		}
-	}
-
-	// If the parent context was cancelled, append a classified context error
-	// so its message is friendly ("scrape timed out"/"scrape canceled") and
-	// its Kind is unavailable, rather than a raw sentinel.
-	if ctx.Err() != nil {
-		failures = append(failures, *classifyContextError("context", ctx.Err()))
 	}
 
 	return results, failures
@@ -216,10 +262,7 @@ func querySingle(ctx context.Context, movieID, rawInput string, scraper models.S
 			// second request.
 			if se, ok := models.AsScraperError(err); ok {
 				if se.Kind != models.ScraperErrorKindNotFound {
-					// Normalize the scraper name to the registry name (scraper.Name())
-					// so display labels are consistent with the normal Search failure path.
-					se.Scraper = scraper.Name()
-					outcome = queryOutcome{failure: se}
+					outcome = queryOutcome{failure: classifyScraperError(scraper.Name(), err, "")}
 					return
 				}
 			} else {
@@ -242,17 +285,19 @@ func querySingle(ctx context.Context, movieID, rawInput string, scraper models.S
 		}
 
 		if scraperQuery != movieID {
-			retryResult, retryErr := safeSearch(ctx, scraper, movieID)
-			if retryErr == nil {
-				outcome = queryOutcome{result: retryResult}
+			if se, ok := models.AsScraperError(err); ok && se.Kind == models.ScraperErrorKindNotFound {
+				retryResult, retryErr := safeSearch(ctx, scraper, movieID)
+				if retryErr == nil {
+					outcome = queryOutcome{result: retryResult}
+					return
+				}
+				if isContextError(ctx, retryErr) {
+					outcome = queryOutcome{failure: classifyContextError(scraper.Name(), retryErr)}
+					return
+				}
+				outcome = queryOutcome{failure: classifyScraperError(scraper.Name(), retryErr, fmt.Sprintf("%v (mapped query: %v)", retryErr, err))}
 				return
 			}
-			if isContextError(ctx, retryErr) {
-				outcome = queryOutcome{failure: classifyContextError(scraper.Name(), retryErr)}
-				return
-			}
-			outcome = queryOutcome{failure: classifyScraperError(scraper.Name(), retryErr, fmt.Sprintf("%v (mapped query: %v)", retryErr, err))}
-			return
 		}
 
 		outcome = queryOutcome{failure: classifyScraperError(scraper.Name(), err, "")}
@@ -376,13 +421,29 @@ func classifyScraperError(scraperName string, err error, fallbackMsg string) *mo
 // cancelled are not recorded, so a user-initiated batch cancel or a per-file
 // context timeout does not pollute the breaker with false Unavailable counts.
 // The breaker is nil-safe for Scraper instances constructed without New.
+func (s *Scraper) shouldSkipPlaceholderFilter(scraperName string) bool {
+	if s.cfg == nil || len(s.cfg.ScreenshotPriority) == 0 {
+		return false
+	}
+	return !slices.Contains(s.cfg.ScreenshotPriority, scraperName)
+}
+
 func (s *Scraper) queryWithBreaker(ctx context.Context, movieID, rawInput string, scraper models.Scraper) queryOutcome {
+	// A dead context must not reach the breaker: skipFailure would spend the
+	// half-open probe on a query that cannot run.
+	if err := ctx.Err(); err != nil {
+		return queryOutcome{failure: classifyContextError(scraper.Name(), err)}
+	}
 	if s.breaker != nil {
 		if skip := s.breaker.skipFailure(scraper.Name()); skip != nil {
 			return queryOutcome{failure: skip}
 		}
 	}
-	outcome := querySingle(ctx, movieID, rawInput, scraper)
+	queryCtx := ctx
+	if s.shouldSkipPlaceholderFilter(scraper.Name()) {
+		queryCtx = placeholder.WithSkipFilter(ctx)
+	}
+	outcome := querySingle(queryCtx, movieID, rawInput, scraper)
 	if s.breaker != nil && ctx.Err() == nil {
 		if outcome.result != nil {
 			s.breaker.recordOutcome(scraper.Name(), nil)

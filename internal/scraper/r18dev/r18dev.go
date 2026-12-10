@@ -3,7 +3,9 @@ package r18dev
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -19,6 +21,7 @@ import (
 	"github.com/javinizer/javinizer-go/internal/models"
 	"github.com/javinizer/javinizer-go/internal/r18devdump"
 	"github.com/javinizer/javinizer-go/internal/ratelimit"
+	"github.com/javinizer/javinizer-go/internal/remasterid"
 	"github.com/javinizer/javinizer-go/internal/scraper/image/placeholder"
 	"github.com/javinizer/javinizer-go/internal/scraperutil"
 )
@@ -40,24 +43,24 @@ var (
 // scraper implements the R18.dev scraper.
 type scraper struct {
 	client            *resty.Client
+	mediaClient       *resty.Client
 	enabled           bool
 	language          string
 	maxRetries        int
 	respectRetryAfter bool
-	proxyOverride     *models.ProxyConfig
-	downloadProxy     *models.ProxyConfig
+	retryBackoffBase  time.Duration
 	rateLimiter       *ratelimit.Limiter
-	settings          models.ScraperSettings  // stores the full settings for Config() method
-	dumpLookup        models.R18DevDumpLookup // optional local dump for exact content_id resolution
+	settings          models.ScraperSettings
+	dumpLookup        models.R18DevDumpLookup
 }
 
 // New creates a new R18.dev scraper
 // newScraper creates a new R18.dev scraper.
-func newScraper(settings *models.ScraperSettings, globalProxy *models.ProxyConfig, globalFlareSolverr models.FlareSolverrConfig, dumpLookup models.R18DevDumpLookup) *scraper {
+func newScraper(settings *models.ScraperSettings, globalProxy *models.ProxyConfig, globalFlareSolverr models.FlareSolverrConfig, dumpLookup models.R18DevDumpLookup, downloadProxy ...*models.ProxyConfig) *scraper {
 	result := httpclient.InitScraperClient(settings, globalProxy, globalFlareSolverr,
-		httpclient.WithScraperHeaders(httpclient.R18DevHeaders()),
-		httpclient.WithScraperHeaders(httpclient.RefererHeader("https://r18.dev/")),
-		httpclient.WithScraperHeaders(httpclient.UserAgentHeader(settings.UserAgent)),
+		httpclient.WithHeaders(httpclient.R18DevHeaders()),
+		httpclient.WithHeaders(httpclient.RefererHeader("https://r18.dev/")),
+		httpclient.WithHeaders(httpclient.UserAgentHeader(settings.UserAgent)),
 	)
 	client := result.Client
 
@@ -70,7 +73,7 @@ func newScraper(settings *models.ScraperSettings, globalProxy *models.ProxyConfi
 	} else {
 		client.SetHeader("Accept-Language", "en-US,en;q=0.9,ja;q=0.8")
 	}
-	client.SetHeader("Accept-Encoding", "gzip, deflate, br")
+	client.SetHeader("Accept-Encoding", "gzip")
 	client.SetHeader("Connection", "keep-alive")
 
 	if result.ProxyEnabled && result.ProxyProfile.URL != "" {
@@ -85,15 +88,19 @@ func newScraper(settings *models.ScraperSettings, globalProxy *models.ProxyConfi
 
 	respectRetryAfter := settings.ShouldRespectRetryAfter(true) // Default: respect Cloudflare Retry-After header on 429 responses
 
+	var mediaClient *resty.Client
+	if hasDownloadProxy(settings, downloadProxy) {
+		mediaClient = httpclient.NewImageClient(settings, globalProxy, downloadProxy...)
+	}
+
 	scraper := &scraper{
 		client:            client,
+		mediaClient:       mediaClient,
 		enabled:           settings.Enabled,
 		language:          language,
 		rateLimiter:       ratelimit.NewLimiter(time.Duration(settings.RateLimit) * time.Millisecond),
 		maxRetries:        maxRetries,
 		respectRetryAfter: respectRetryAfter,
-		proxyOverride:     settings.Proxy,
-		downloadProxy:     settings.DownloadProxy,
 		settings:          *settings,
 		dumpLookup:        dumpLookup,
 	}
@@ -103,6 +110,20 @@ func newScraper(settings *models.ScraperSettings, globalProxy *models.ProxyConfi
 	}
 
 	return scraper
+}
+
+func hasDownloadProxy(settings *models.ScraperSettings, downloadProxy []*models.ProxyConfig) bool {
+	if len(downloadProxy) > 0 && downloadProxy[0] != nil {
+		return true
+	}
+	return settings != nil && settings.DownloadProxy != nil
+}
+
+func (s *scraper) mediaHTTPClient() *resty.Client {
+	if s.mediaClient != nil {
+		return s.mediaClient
+	}
+	return s.client
 }
 
 // Name returns the scraper identifier
@@ -126,15 +147,8 @@ func (s *scraper) Close() error {
 	return nil
 }
 
-// CanHandleURL returns true if this scraper can handle the given URL
 func (s *scraper) CanHandleURL(rawURL string) bool {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	return host == "r18.dev" || strings.HasSuffix(host, ".r18.dev") ||
-		host == "r18.com" || strings.HasSuffix(host, ".r18.com")
+	return scraperutil.URLMatchesHost(rawURL, "r18.dev", "r18.com")
 }
 
 // ExtractIDFromURL extracts the movie ID from an R18.dev URL
@@ -194,16 +208,15 @@ func (s *scraper) ScrapeURL(ctx context.Context, urlStr string) (*models.Scraper
 	// Search's width heuristic cannot discard that evidence; in particular,
 	// rct100000hd must not accept rct100000h or a neighboring catalog row.
 	// Separator-pinned display URLs retain their existing display semantics.
-	id = stripRentalSuffixMarkerAware(id)
+	id = remasterid.StripRentalSuffix(id)
 	marker, _ := classifyRemaster(id)
-	rawContentIDURL := marker != "" &&
-		(r18CIDAnchoredRegex.MatchString(id) || r18PrefixedCIDRegex.MatchString(id))
-	if rawContentIDURL && !rawRemasterCIDEqual(data.ContentID, id) {
+	rawContentIDURL := marker != "" && remasterid.IsCompactOrChannelCID(id)
+	if rawContentIDURL && !remasterid.RawCIDEqual(data.ContentID, id) {
 		return nil, models.NewScraperNotFoundError("R18.dev", "response content ID does not match the requested URL")
 	}
 	res, err := s.parseResponse(ctx, &data, urlStr)
 	if err == nil {
-		res, err = guardRemasterResultWithIdentity(id, res, rawContentIDURL || isRawRemasterContentIDQuery(id))
+		res, err = guardRemasterResultWithIdentity(id, res, rawContentIDURL || remasterid.IsRawCIDShape(id))
 	}
 	return res, err
 }
@@ -240,14 +253,7 @@ func redactLogURL(rawURL string) string {
 }
 
 func (s *scraper) ResolveDownloadProxyForHost(host string) (*models.ProxyConfig, *models.ProxyConfig, bool) {
-	host = strings.ToLower(strings.TrimSpace(host))
-	if host == "" {
-		return nil, nil, false
-	}
-	if host == "r18.dev" || strings.HasSuffix(host, ".r18.dev") {
-		return s.downloadProxy, s.proxyOverride, true
-	}
-	return nil, nil, false
+	return scraperutil.ResolveDownloadProxyForHost(host, &s.settings, "r18.dev")
 }
 
 func (s *scraper) GetURL(ctx context.Context, id string) (string, error) {
@@ -257,6 +263,32 @@ func (s *scraper) GetURL(ctx context.Context, id string) (string, error) {
 func (s *scraper) getURLCtx(ctx context.Context, id string) (string, error) {
 	normalized := normalizeID(id)
 	return fmt.Sprintf(apiURL, normalized), nil
+}
+
+const maxRateLimitWait = 60 * time.Second
+
+func (s *scraper) computeRateLimitWait(attempt int, retryAfter string) time.Duration {
+	base := s.retryBackoffBase
+	if base <= 0 {
+		base = time.Second
+	}
+	shift := min(attempt, 10)
+	backoffTime := time.Duration(1<<uint(shift)) * base
+	waitTime := backoffTime
+
+	if s.respectRetryAfter && retryAfter != "" {
+		if seconds, parseErr := strconv.Atoi(retryAfter); parseErr == nil && seconds > 0 {
+			retryAfterTime := time.Duration(min(seconds, int(maxRateLimitWait/time.Second))) * time.Second
+			waitTime = max(retryAfterTime, backoffTime)
+		}
+	}
+
+	return min(waitTime, maxRateLimitWait)
+}
+
+func isRetryExhaustedRateLimit(err error) bool {
+	se, ok := models.AsScraperError(err)
+	return ok && (se.StatusCode == http.StatusTooManyRequests || se.StatusCode == http.StatusServiceUnavailable)
 }
 
 // doRequestWithRetry performs an HTTP request with retry logic for rate limiting
@@ -277,34 +309,15 @@ func (s *scraper) doRequestWithRetryCtx(ctx context.Context, url string) (*resty
 
 		// Handle rate limiting
 		if resp != nil && (resp.StatusCode() == 429 || resp.StatusCode() == 503) {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			retryAfter := resp.Header().Get("Retry-After")
+			waitTime := s.computeRateLimitWait(attempt, retryAfter)
+			s.rateLimiter.Cooldown(waitTime, min(waitTime, 500*time.Millisecond))
 
 			if attempt < s.maxRetries {
-				// Calculate exponential backoff: 1s, 2s, 4s, 8s...
-				backoffTime := time.Duration(1<<uint(attempt)) * time.Second
-
-				var waitTime time.Duration
-
-				// Parse Retry-After header if configured to respect it
-				if s.respectRetryAfter && retryAfter != "" {
-					if seconds, parseErr := strconv.Atoi(retryAfter); parseErr == nil {
-						retryAfterTime := time.Duration(seconds) * time.Second
-						// Use the maximum of Retry-After and exponential backoff
-						waitTime = max(retryAfterTime, backoffTime)
-					}
-				}
-
-				// Fall back to exponential backoff if no Retry-After or parse failed
-				if waitTime == 0 {
-					waitTime = backoffTime
-				}
-
-				logging.Warnf("R18: Rate limited (429), retrying in %v (attempt %d/%d)", waitTime, attempt+1, s.maxRetries)
-				select {
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				case <-time.After(waitTime):
-				}
+				logging.Warnf("R18: Rate limited (%d), retrying in %v (attempt %d/%d)", resp.StatusCode(), waitTime, attempt+1, s.maxRetries)
 				continue
 			}
 
@@ -329,6 +342,11 @@ type r18ContentIDResolver struct {
 }
 
 func (r *r18ContentIDResolver) ResolveURL(ctx context.Context, id string) (string, bool) {
+	resolved, ok, _ := r.resolveURLWithErr(ctx, id)
+	return resolved, ok
+}
+
+func (r *r18ContentIDResolver) resolveURLWithErr(ctx context.Context, id string) (string, bool, error) {
 	s := r.scraper
 
 	// The local r18.dev dump is consulted once, up front, by Search via
@@ -374,7 +392,7 @@ func (r *r18ContentIDResolver) ResolveURL(ctx context.Context, id string) (strin
 	for _, idVariation := range uniqueVariations {
 		if err := ctx.Err(); err != nil {
 			logging.Debugf("R18: Context cancelled during dvd_id lookup for %s", id)
-			break
+			return "", false, err
 		}
 		dvdIDURL := fmt.Sprintf("%s/videos/vod/movies/detail/-/dvd_id=%s/json", baseURL, idVariation)
 		logging.Debugf("R18: Trying dvd_id lookup: %s (%s)", idVariation, dvdIDURL)
@@ -382,7 +400,7 @@ func (r *r18ContentIDResolver) ResolveURL(ctx context.Context, id string) (strin
 		resp, err := s.doRequestWithRetryCtx(ctx, dvdIDURL)
 		if err != nil {
 			logging.Debugf("R18: Failed to lookup with %s: %v", idVariation, err)
-			continue
+			return "", false, err
 		}
 
 		if resp.StatusCode() == 200 {
@@ -394,23 +412,23 @@ func (r *r18ContentIDResolver) ResolveURL(ctx context.Context, id string) (strin
 						continue
 					}
 					returnedDVDID := normalizeDVDID(lookupData.DVDID)
-					if foldedMarker != "" && lookupData.DVDID != "" && displayIDsMatchByIdentity(lookupData.DVDID, id) {
+					if foldedMarker != "" && lookupData.DVDID != "" && remasterid.DisplayIDsMatch(lookupData.DVDID, id) {
 						// Marker-carrying display identity match (H/HD-folded) — trust it.
 						contentID := lookupData.ContentID
 						logging.Debugf("R18: ✓ Resolved marker query %s (display %s) to content-id: %s", id, lookupData.DVDID, contentID)
-						return fmt.Sprintf("%s/videos/vod/movies/detail/-/combined=%s/json", baseURL, contentID), true
+						return fmt.Sprintf("%s/videos/vod/movies/detail/-/combined=%s/json", baseURL, contentID), true, nil
 					}
 					if returnedDVDID == idVariation {
 						// Exact normalized dvd_id match — trust it immediately, unless
 						// normalization collapsed a pinned T/T28 boundary: a marker query
 						// only trusts a row whose display identity agrees.
-						if foldedMarker != "" && lookupData.DVDID != "" && !displayIDsMatchByIdentity(lookupData.DVDID, id) {
+						if foldedMarker != "" && lookupData.DVDID != "" && !remasterid.DisplayIDsMatch(lookupData.DVDID, id) {
 							// claims a conflicting display identity; do not trust it
 							continue
 						}
 						contentID := lookupData.ContentID
 						logging.Debugf("R18: ✓ Resolved %s (tried: %s) to content-id: %s", id, idVariation, contentID)
-						return fmt.Sprintf("%s/videos/vod/movies/detail/-/combined=%s/json", baseURL, contentID), true
+						return fmt.Sprintf("%s/videos/vod/movies/detail/-/combined=%s/json", baseURL, contentID), true, nil
 					}
 					// Fuzzy match: null dvd_id, but the content_id core-matches the
 					// query. Record it as a fallback but keep trying variations —
@@ -435,6 +453,9 @@ func (r *r18ContentIDResolver) ResolveURL(ctx context.Context, id string) (strin
 			}
 		} else {
 			logging.Debugf("R18: Content-ID lookup returned status %d for %s", resp.StatusCode(), idVariation)
+			if isAbortableResolutionStatus(resp.StatusCode()) {
+				return "", false, models.NewScraperStatusError("R18.dev", resp.StatusCode(), fmt.Sprintf("R18.dev returned status code %d", resp.StatusCode()))
+			}
 		}
 	}
 
@@ -452,9 +473,12 @@ func (r *r18ContentIDResolver) ResolveURL(ctx context.Context, id string) (strin
 	// is NOT tried first because it may itself be a non-canonical prefix
 	// (e.g. 436abf00030 for ABF-030) that core-matches but is a different product.
 	contentIDURL, err := s.resolveByContentIDVariations(ctx, id)
-	if err == nil && contentIDURL != "" {
+	if err != nil {
+		return "", false, err
+	}
+	if contentIDURL != "" {
 		logging.Debugf("R18: Resolved via content-id variations: %s", contentIDURL)
-		return contentIDURL, true
+		return contentIDURL, true, nil
 	}
 
 	// Step 3: Fall back to the fuzzy dvd_id result (null dvd_id) if variation
@@ -463,10 +487,10 @@ func (r *r18ContentIDResolver) ResolveURL(ctx context.Context, id string) (strin
 	// surfaced it via its fuzzy match.
 	if fuzzyContentIDURL != "" && ctx.Err() == nil {
 		logging.Debugf("R18: Falling back to fuzzy dvd_id content-id: %s", fuzzyContentIDURL)
-		return fuzzyContentIDURL, true
+		return fuzzyContentIDURL, true, nil
 	}
 
-	return "", false
+	return "", false, nil
 }
 
 // Search searches for and scrapes metadata for a given movie ID with context support
@@ -478,7 +502,7 @@ func (s *scraper) Search(ctx context.Context, id string) (*models.ScraperResult,
 	// DMM rental content ids (e.g. dv00899air, 1rct00156hr) never exist on
 	// r18.dev: normalize to the base identity before the dump lookup,
 	// classification, candidate generation and raw-identity comparisons.
-	id = stripRentalSuffixPreserveCase(id)
+	id = remasterid.StripRentalSuffixPreserveCase(id)
 
 	// Dump fast path: on a dvd_id hit the dump returns a complete
 	// ScraperResult with no r18.dev API call at all; on a norm miss it may
@@ -488,7 +512,7 @@ func (s *scraper) Search(ctx context.Context, id string) (*models.ScraperResult,
 	result, dumpCandidates := s.searchFromDump(ctx, id)
 	if result != nil {
 		// Supply proven raw ownership without bypassing marker sanitization.
-		rawIdentity := result.ContentID == id || isRawRemasterContentIDQuery(id)
+		rawIdentity := result.ContentID == id || remasterid.IsRawCIDShape(id)
 		if guarded, err := guardRemasterResultWithIdentity(id, result, rawIdentity); err == nil {
 			return guarded, nil
 		}
@@ -508,6 +532,9 @@ func (s *scraper) Search(ctx context.Context, id string) (*models.ScraperResult,
 			return guardRemasterResult(id, res)
 		} else if fetchErr != nil {
 			logging.Debugf("R18: dump-resolved candidate %s failed for %s: %v", candidateURL, id, fetchErr)
+			if isAbortableCandidateErr(ctx, fetchErr) {
+				return nil, fetchErr
+			}
 		}
 	}
 
@@ -515,7 +542,11 @@ func (s *scraper) Search(ctx context.Context, id string) (*models.ScraperResult,
 	resolver := &r18ContentIDResolver{scraper: s}
 
 	var finalURL string
-	if resolvedURL, ok := resolver.ResolveURL(ctx, id); ok {
+	resolvedURL, ok, resolveErr := resolver.resolveURLWithErr(ctx, id)
+	if resolveErr != nil {
+		return nil, resolveErr
+	}
+	if ok {
 		finalURL = resolvedURL
 	} else {
 		// Fallback: use normalized ID URL (normalization is total; it cannot error)
@@ -526,6 +557,11 @@ func (s *scraper) Search(ctx context.Context, id string) (*models.ScraperResult,
 	res, err := s.fetchAndParseCombined(ctx, finalURL, id)
 	if err != nil {
 		return nil, err
+	}
+	// The resolver checked identity; the normalized URL is a guess that
+	// r18.dev may answer with another title.
+	if !ok && scraperutil.MovieIDsConflict(res.ID, id) {
+		return nil, models.NewScraperNotFoundError("R18.dev", fmt.Sprintf("movie %s not found on R18.dev", id))
 	}
 	return guardRemasterResult(id, res)
 }
@@ -581,7 +617,7 @@ func (s *scraper) fetchAndParseCombined(ctx context.Context, url, queryID string
 		return nil, fmt.Errorf("failed to parse R18.dev response (preview: %s): %w", bodyPreview, err)
 	}
 
-	if marker, series := classifyRemaster(queryID); marker != "" && !isRawRemasterContentIDQuery(queryID) && !markerVariationAccept(resp.Body(), queryID, marker, series) {
+	if marker, series := classifyRemaster(queryID); marker != "" && !remasterid.IsRawCIDShape(queryID) && !markerVariationAccept(resp.Body(), queryID, marker, series) {
 		return nil, models.NewScraperNotFoundError("R18.dev", "response conflicts with the requested remaster identity")
 	}
 
@@ -603,18 +639,9 @@ func (s *scraper) parseResponse(ctx context.Context, data *r18Response, sourceUR
 		Runtime:   data.Runtime,
 	}
 
-	// Build translations for both languages if API provides both English and Japanese data
 	result.Translations = s.buildTranslations(data, movieID)
-
 	resolveLocalizedStrings(s.language, data, result)
-
-	// Parse release date (now in YYYY-MM-DD format)
-	if data.ReleaseDate != "" {
-		t, err := time.Parse("2006-01-02", data.ReleaseDate)
-		if err == nil {
-			result.ReleaseDate = &t
-		}
-	}
+	result.ReleaseDate = parseReleaseDate(data.ReleaseDate)
 
 	resolveActresses(data, result)
 	resolveGenres(s.language, data, result)
@@ -642,22 +669,16 @@ func resolveIDs(data *r18Response) string {
 	if data.ContentID == "" {
 		return ""
 	}
-	series, number, ez, marker, ok := r18ParseRemasterTail(data.ContentID)
+	tail, ok := remasterid.ParseTail(data.ContentID)
 	if !ok {
 		return contentIDToID(data.ContentID)
 	}
-	if _, unresolved := unprovenT28CIDNumber(data.ContentID); marker == "ai" || unresolved {
+	if _, unresolved := remasterid.UnprovenT28CIDNumber(data.ContentID); tail.Marker == "ai" || unresolved {
 		return ""
 	}
-	return remasterCIDDisplayID(series, number, ez)
+	return remasterCIDDisplayID(tail.Series, tail.Number, tail.Suffix)
 }
 
-// remasterCIDDisplayID renders the parsed identity of an H/HD remaster
-// content id as its canonical display ID, normalizing number padding the way
-// contentIDToID does (1rct00156h -> RCT-156H, 7zzqq00042h -> ZZQQ-042H). The
-// parse is T/T28-aware, so a catalog-prefixed t28 cid keeps its real series
-// (9t2800123h -> T28-123H) where contentIDToID's plain regex split would
-// misread it as series t and fabricate a conflicting display identity.
 func remasterCIDDisplayID(series, number, ez string) string {
 	if num, err := strconv.Atoi(number); err == nil {
 		number = fmt.Sprintf("%03d", num)
@@ -665,118 +686,53 @@ func remasterCIDDisplayID(series, number, ez string) string {
 	return strings.ToUpper(series) + "-" + number + strings.ToUpper(ez) + "H"
 }
 
-// cidCarriesRemasterMarker reports whether the content id itself ends in a
-// remaster marker (h/hd/ai, with optional e/z).
 func cidCarriesRemasterMarker(cid string) bool {
-	_, _, _, marker, ok := r18ParseRemasterTail(cid)
-	return ok && marker != ""
+	tail, ok := remasterid.ParseTail(cid)
+	return ok && tail.Marker != ""
 }
 
-// resolveLocalizedStrings populates title, description, director, maker, label, and series
-// on the result based on the configured language preference.
-func resolveLocalizedStrings(language string, data *r18Response, result *models.ScraperResult) {
-	result.Title = scraperutil.CleanString(selectLocalizedString(language, data.TitleEn, data.TitleJA))
-	result.OriginalTitle = scraperutil.CleanString(data.TitleJA) // Japanese title
-	result.Description = scraperutil.CleanString(selectLocalizedString(language, data.DescriptionEn, data.Description))
-
-	// Parse director based on configured language preference.
-	// Try directors array first (new API format), then fall back to flat fields
+func responseLocalizedFields(data *r18Response) localizedMovieFields {
+	var directorEn, directorJa string
 	if len(data.Directors) > 0 {
-		if language == "ja" {
-			result.Director = scraperutil.CleanString(getPreferredString(data.Directors[0].NameKanji, data.Directors[0].NameRomaji))
-		} else {
-			result.Director = scraperutil.CleanString(getPreferredString(data.Directors[0].NameRomaji, data.Directors[0].NameKanji))
-		}
+		directorEn, directorJa = resolveDirectorPair(data.Directors[0].NameRomaji, data.Directors[0].NameKanji)
 	} else {
-		// Deprecated: Legacy format fallback.
-		result.Director = scraperutil.CleanString(selectLocalizedString(language, data.DirectorEn, data.Director))
+		directorEn, directorJa = resolveDirectorPair(data.DirectorEn, data.Director)
 	}
-
-	// Parse maker/studio based on configured language preference.
-	result.Maker = scraperutil.CleanString(selectLocalizedString(language, data.MakerNameEn, data.MakerNameJa))
-	if result.Maker == "" {
-		// Deprecated: Legacy format fallback.
-		result.Maker = scraperutil.CleanString(selectLocalizedString(language, "", data.Maker.Name))
-	}
-
-	result.Label = scraperutil.CleanString(selectLocalizedString(language, data.LabelNameEn, data.LabelNameJa))
-	if result.Label == "" {
-		// Deprecated: Legacy format fallback.
-		result.Label = scraperutil.CleanString(selectLocalizedString(language, "", data.Label.Name))
-	}
-
-	// Parse series based on configured language preference.
-	if language == "ja" {
-		result.Series = scraperutil.CleanString(getPreferredString(data.SeriesNameJa, getPreferredString(data.Series.Name, getPreferredString(data.SeriesName, data.SeriesNameEn))))
-	} else {
-		result.Series = scraperutil.CleanString(getPreferredString(data.SeriesNameEn, getPreferredString(data.SeriesNameJa, getPreferredString(data.Series.Name, data.SeriesName))))
+	return localizedMovieFields{
+		TitleEn:          data.TitleEn,
+		TitleJa:          data.TitleJA,
+		DescriptionEn:    data.DescriptionEn,
+		DescriptionJa:    data.Description,
+		DirectorEn:       directorEn,
+		DirectorJa:       directorJa,
+		MakerEn:          data.MakerNameEn,
+		MakerJa:          data.MakerNameJa,
+		MakerLegacy:      data.Maker.Name,
+		LabelEn:          data.LabelNameEn,
+		LabelJa:          data.LabelNameJa,
+		LabelLegacy:      data.Label.Name,
+		SeriesEn:         data.SeriesNameEn,
+		SeriesJa:         data.SeriesNameJa,
+		SeriesLegacyObj:  data.Series.Name,
+		SeriesLegacyName: data.SeriesName,
 	}
 }
 
-// resolveActresses parses actress details from the API response into the result.
+func resolveLocalizedStrings(language string, data *r18Response, result *models.ScraperResult) {
+	applyLocalizedStrings(language, responseLocalizedFields(data), result)
+}
+
 func resolveActresses(data *r18Response, result *models.ScraperResult) {
 	result.Actresses = make([]models.ActressInfo, 0, len(data.Actresses))
 	for _, actress := range data.Actresses {
-		// Build thumb URL from image_url field
-		thumbURL := actress.ImageURL
-		if thumbURL != "" && !strings.HasPrefix(thumbURL, "http") {
-			thumbURL = "https://pics.dmm.co.jp/mono/actjpgs/" + thumbURL
-		}
-
-		// If no image URL provided, construct from romaji name
-		if thumbURL == "" && actress.NameRomaji != "" {
-			parts := strings.Fields(actress.NameRomaji)
-			var filename string
-			if len(parts) >= 2 {
-				// Reverse the order: lastname_firstname
-				lastname := strings.ToLower(parts[1])
-				firstname := strings.ToLower(parts[0])
-				filename = lastname + "_" + firstname
-			} else if len(parts) == 1 {
-				filename = strings.ToLower(parts[0])
-			}
-			filename = specialCharsRegex.ReplaceAllString(filename, "")
-			if filename != "" {
-				thumbURL = "https://pics.dmm.co.jp/mono/actjpgs/" + filename + ".jpg"
-			}
-		}
-
-		// Parse romaji name into first/last names
-		firstName := ""
-		lastName := ""
-		if actress.NameRomaji != "" {
-			parts := strings.Fields(actress.NameRomaji)
-			if len(parts) > 0 {
-				firstName = parts[0]
-			}
-			if len(parts) > 1 {
-				lastName = parts[1]
-			}
-		}
-
-		result.Actresses = append(result.Actresses, models.ActressInfo{
-			DMMID:        actress.ID,
-			FirstName:    firstName,
-			LastName:     lastName,
-			JapaneseName: scraperutil.CleanString(actress.NameKanji),
-			ThumbURL:     thumbURL,
-		})
+		result.Actresses = append(result.Actresses, buildActressInfo(actress.ID, actress.ImageURL, actress.NameRomaji, actress.NameKanji))
 	}
 }
 
-// resolveGenres parses genre categories from the API response into the result.
 func resolveGenres(language string, data *r18Response, result *models.ScraperResult) {
 	result.Genres = make([]string, 0, len(data.Categories))
 	for _, category := range data.Categories {
-		var genreName string
-		if language == "ja" {
-			// Deprecated: Legacy format fallback.
-			genreName = scraperutil.CleanString(getPreferredString(category.NameJa, getPreferredString(category.NameEn, category.Name)))
-		} else {
-			// Deprecated: Legacy format fallback.
-			genreName = scraperutil.CleanString(getPreferredString(category.NameEn, getPreferredString(category.NameJa, category.Name)))
-		}
-		if genreName != "" {
+		if genreName := selectLocalizedGenre(language, category.NameEn, category.NameJa, category.Name); genreName != "" {
 			result.Genres = append(result.Genres, genreName)
 		}
 	}
@@ -802,7 +758,8 @@ func resolveMediaURLs(ctx context.Context, s *scraper, data *r18Response, result
 		// (below) requires it. UpgradeDMMCoverCDN is applied after discovery.
 		result.CoverURL = coverImageURL
 
-		posterURL, shouldCrop := imageutil.GetOptimalPosterURL(coverImageURL, s.client.GetClient())
+		mediaClient := s.mediaHTTPClient()
+		posterURL, shouldCrop := imageutil.GetOptimalPosterURL(coverImageURL, mediaClient.GetClient())
 		result.ShouldCropPoster = shouldCrop
 		if shouldCrop {
 			result.PosterURL = coverImageURL
@@ -811,7 +768,7 @@ func resolveMediaURLs(ctx context.Context, s *scraper, data *r18Response, result
 		}
 
 		if result.PosterURL == coverImageURL && data.ContentID != "" {
-			if awsURL := s.resolveAwsimgsrcPoster(ctx, data.ContentID, s.client.GetClient()); awsURL != "" {
+			if awsURL := s.resolveAwsimgsrcPoster(ctx, data.ContentID, mediaClient.GetClient()); awsURL != "" {
 				result.PosterURL = awsURL
 				result.ShouldCropPoster = false
 			}
@@ -837,7 +794,7 @@ func resolveMediaURLs(ctx context.Context, s *scraper, data *r18Response, result
 	if len(result.ScreenshotURL) > 0 {
 		cfg := placeholder.ConfigFromSettings(&s.settings, placeholder.DefaultDMMPlaceholderHashes)
 		if cfg.Enabled {
-			filtered, count := placeholder.FilterURLs(ctx, s.client, result.ScreenshotURL, cfg)
+			filtered, count := placeholder.FilterURLs(ctx, s.mediaHTTPClient(), result.ScreenshotURL, cfg)
 			if count > 0 {
 				logging.Debugf("r18dev: Filtered %d placeholder screenshots", count)
 				result.ScreenshotURL = filtered
@@ -847,8 +804,8 @@ func resolveMediaURLs(ctx context.Context, s *scraper, data *r18Response, result
 
 	// Fallback: discover screenshots by probing pics.dmm.co.jp when the API returns none
 	// or when the placeholder filter removes all screenshots
-	if len(result.ScreenshotURL) == 0 && result.CoverURL != "" {
-		if discovered := imageutil.DiscoverScreenshots(result.CoverURL, s.client.GetClient()); len(discovered) > 0 {
+	if len(result.ScreenshotURL) == 0 && result.CoverURL != "" && !placeholder.ShouldSkipFilter(ctx) {
+		if discovered := imageutil.DiscoverScreenshotsCtx(ctx, result.CoverURL, s.mediaHTTPClient().GetClient()); len(discovered) > 0 {
 			logging.Debugf("r18dev: Discovered %d screenshots via cover URL probing for %s", len(discovered), result.ID)
 			result.ScreenshotURL = discovered
 		}
@@ -1006,6 +963,31 @@ func stripDMMPrefix(id string) string {
 // requested id (same series + number) before the variation is accepted. This guards against
 // r18.dev returning a 200 for a different movie that happens to share a prefix slot, so the
 // result does not depend solely on global prefix-table ordering.
+func isAbortableResolutionStatus(status int) bool {
+	return status == http.StatusForbidden ||
+		status == http.StatusUnavailableForLegalReasons ||
+		status == http.StatusTooManyRequests ||
+		status >= http.StatusInternalServerError
+}
+
+func isAbortableCandidateErr(ctx context.Context, err error) bool {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	if isRetryExhaustedRateLimit(err) {
+		return true
+	}
+	if se, ok := models.AsScraperError(err); ok {
+		return se.Kind != models.ScraperErrorKindNotFound
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var urlErr *url.Error
+	return errors.As(err, &urlErr)
+}
+
 func (s *scraper) resolveByContentIDVariations(ctx context.Context, id string) (string, error) {
 	foldedMarker, markerSeries := classifyRemaster(id)
 	variations := r18devdump.ContentIDCandidates(id)
@@ -1024,16 +1006,15 @@ func (s *scraper) resolveByContentIDVariations(ctx context.Context, id string) (
 	for _, variation := range variations {
 		if err := ctx.Err(); err != nil {
 			logging.Debugf("R18: Context cancelled during content-id variation lookup for %s", id)
-			break
+			return "", err
 		}
 		u := fmt.Sprintf("%s/videos/vod/movies/detail/-/combined=%s/json", baseURL, variation)
 		logging.Debugf("R18: Trying content-id variation: %s (%s)", variation, u)
 
 		resp, err := s.doRequestWithRetryCtx(ctx, u)
 		if err != nil {
-			failed++
 			logging.Debugf("R18: Failed content-id variation %s: %v", variation, err)
-			continue
+			return "", err
 		}
 
 		if resp.StatusCode() == 200 {
@@ -1054,6 +1035,9 @@ func (s *scraper) resolveByContentIDVariations(ctx context.Context, id string) (
 			}
 			invalid++
 			continue
+		}
+		if isAbortableResolutionStatus(resp.StatusCode()) {
+			return "", models.NewScraperStatusError("R18.dev", resp.StatusCode(), fmt.Sprintf("R18.dev returned status code %d", resp.StatusCode()))
 		}
 		if resp.StatusCode() == 404 {
 			notFound++
@@ -1097,6 +1081,9 @@ func (s *scraper) resolveAwsimgsrcPoster(ctx context.Context, contentID string, 
 
 	// Try each prefix + 3-digit padded number on awsimgsrc
 	for _, prefix := range prefixes {
+		if ctx.Err() != nil {
+			return ""
+		}
 		id := prefix + series + padded3
 		u := fmt.Sprintf("https://awsimgsrc.dmm.com/dig/mono/movie/%s/%sps.jpg", id, id)
 
@@ -1259,60 +1246,6 @@ type r18Response struct {
 	} `json:"sample"`
 }
 
-// buildTranslations creates translation records for both English and Japanese
-// if the API provides data in both languages
-func (s *scraper) buildTranslations(data *r18Response, movieID string) []models.MovieTranslation {
-	translations := make([]models.MovieTranslation, 0, 2)
-
-	// Add English translation if English data is available
-	if data.TitleEn != "" || data.MakerNameEn != "" || data.LabelNameEn != "" ||
-		data.SeriesNameEn != "" || data.DescriptionEn != "" {
-
-		// Build director from English preference
-		directorEn := ""
-		if len(data.Directors) > 0 {
-			directorEn = scraperutil.CleanString(getPreferredString(data.Directors[0].NameRomaji, data.Directors[0].NameKanji))
-		} else {
-			directorEn = scraperutil.CleanString(getPreferredString(data.DirectorEn, data.Director))
-		}
-
-		translations = append(translations, models.MovieTranslation{
-			Language:      "en",
-			Title:         scraperutil.CleanString(data.TitleEn),
-			OriginalTitle: scraperutil.CleanString(data.TitleJA),
-			Description:   scraperutil.CleanString(data.DescriptionEn),
-			Director:      directorEn,
-			Maker:         scraperutil.CleanString(data.MakerNameEn),
-			Label:         scraperutil.CleanString(data.LabelNameEn),
-			Series:        scraperutil.CleanString(data.SeriesNameEn),
-			SourceName:    s.Name(),
-		})
-	}
-
-	// Add Japanese translation if Japanese data is available
-	if data.TitleJA != "" || data.MakerNameJa != "" || data.LabelNameJa != "" ||
-		data.SeriesNameJa != "" {
-
-		// Build director from Japanese preference
-		directorJa := ""
-		if len(data.Directors) > 0 {
-			directorJa = scraperutil.CleanString(getPreferredString(data.Directors[0].NameKanji, data.Directors[0].NameRomaji))
-		} else {
-			directorJa = scraperutil.CleanString(getPreferredString(data.Director, data.DirectorEn))
-		}
-
-		translations = append(translations, models.MovieTranslation{
-			Language:      "ja",
-			Title:         scraperutil.CleanString(data.TitleJA),
-			OriginalTitle: scraperutil.CleanString(data.TitleJA),
-			Description:   scraperutil.CleanString(data.Description),
-			Director:      directorJa,
-			Maker:         scraperutil.CleanString(data.MakerNameJa),
-			Label:         scraperutil.CleanString(data.LabelNameJa),
-			Series:        scraperutil.CleanString(data.SeriesNameJa),
-			SourceName:    s.Name(),
-		})
-	}
-
-	return translations
+func (s *scraper) buildTranslations(data *r18Response, _ string) []models.MovieTranslation {
+	return buildLocalizedTranslations(s.Name(), responseLocalizedFields(data))
 }

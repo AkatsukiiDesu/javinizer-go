@@ -2,11 +2,9 @@ package worker
 
 import (
 	"context"
-	"sync"
 	"time"
 
 	"github.com/javinizer/javinizer-go/internal/applyplan"
-	"github.com/javinizer/javinizer-go/internal/database"
 	"github.com/javinizer/javinizer-go/internal/models"
 	"github.com/javinizer/javinizer-go/internal/operationmode"
 	"github.com/javinizer/javinizer-go/internal/scrapeevidence"
@@ -33,13 +31,29 @@ type ApplyFileResult struct {
 	Err    error
 }
 
+// Warnings lists the organizer warnings, plus the recovery warning when the
+// apply succeeded. A failed apply supersedes its recovery warning. Entries are
+// raw; callers redact them for persistence.
+func (r *ApplyFileResult) Warnings() []string {
+	if r.Result == nil {
+		return nil
+	}
+	var out []string
+	if r.Result.OrganizeResult != nil {
+		out = append(out, r.Result.OrganizeResult.Warnings...)
+	}
+	if r.Err == nil && r.Result.RecoveryWarning != "" {
+		out = append(out, r.Result.RecoveryWarning)
+	}
+	return out
+}
+
 // BatchJobConfig holds the narrow configuration fields BatchJob actually consumes
 // from *config.Config. Instead of passing the full config monolith (200+ fields),
 // callers provide only the 4 fields BatchJob reads during scrape and apply phases.
 type BatchJobConfig struct {
 	MaxWorkers      int           // cfg.Performance.MaxWorkers → pool sizing
 	WorkerTimeout   time.Duration // cfg.Performance.WorkerTimeout → per-task timeout
-	RequestTimeout  time.Duration // cfg.Scrapers.RequestTimeoutSeconds → overall scrape operation timeout
 	ScraperPriority []string      // cfg.Scrapers.Priority → selected scrapers
 	NFOEnabled      bool          // cfg.Metadata.NFO.Feature.Enabled → NFO generation toggle
 	PosterDisabled  bool          // derived from !cfg.Output.Download.DownloadPoster; marker gate skips blocking when set
@@ -60,6 +74,7 @@ type batchJobBase struct {
 	Progress              float64                         `json:"progress"`
 	Destination           string                          `json:"destination"`
 	TempDir               string                          `json:"temp_dir"`
+	ProfileID             string                          `json:"profile_id,omitempty"`
 	StartedAt             time.Time                       `json:"started_at"`
 	CompletedAt           *time.Time                      `json:"completed_at,omitempty"`
 	OrganizedAt           *time.Time                      `json:"organized_at,omitempty"`
@@ -71,6 +86,14 @@ type batchJobBase struct {
 	CurrentPhase          string                          `json:"current_phase,omitempty"`
 	ApplyGeneration       uint64                          `json:"apply_generation"`
 	IsDeleted             bool                            `json:"is_deleted"`
+}
+
+// JobProgressCounts holds lightweight job progress counters without cloning results.
+type JobProgressCounts struct {
+	TotalFiles      int
+	Completed       int
+	Failed          int
+	ApplyGeneration uint64
 }
 
 // BatchJobStatus is a read-only snapshot of BatchJob state for API consumers.
@@ -182,20 +205,23 @@ func (h *RescrapeRecoveryHandle) Finalize() {
 // Atomic sub-interfaces
 // ---------------------------------------------------------------------------
 
-// JobReader provides read-only access to job state.
-// Consumers that only need to observe job status and results should depend
-// on this narrow interface rather than the full composite.
-// Per the result-store extraction: GetMovieResult/GetResults return
-// resultstore.* types (MovieLookup moved to the resultstore package).
+// JobReader provides read-only access to job state and movie lookups.
 type JobReader interface {
 	GetID() string
+	GetProfileID() string
 	GetJobStatus() models.JobStatus
-	// GetCurrentPhase reports which phase ("scrape"/"apply") owns a Running
-	// job, "" when idle (POSTER-WRITE-HARDENING D16 admission gate).
 	GetCurrentPhase() string
 	GetStatus() *BatchJobStatus
+	GetProgressCounts() JobProgressCounts
+	GetTempDir() string
 	GetMovieResult(filePath string) (*resultstore.MovieResult, error)
 	GetResults() []resultstore.MovieResult
+	FindFilePathsForMovieID(movieID string) []string
+	FindMovieResultForMovieID(movieID string) (*resultstore.MovieResult, error)
+	GetMovieResultsForMovieID(movieID string) []*resultstore.MovieResult
+	GetFileMatchInfosForMovieID(movieID string) []models.FileMatchInfo
+	GetFileResultByResultID(resultID string) (*resultstore.MovieResult, string, bool)
+	GetProvenance(filePath string) *resultstore.ProvenanceData
 	Subscribe() JobEventSubscriber
 }
 
@@ -249,6 +275,8 @@ type JobEditor interface {
 	// ApplyFieldOverrideWithRevisions also returns the family revision snapshot
 	// captured before the keyed operation releases its lock.
 	ApplyFieldOverrideWithRevisions(ctx context.Context, resultID, fieldKey, source string) (*resultstore.MovieResult, *resultstore.ProvenanceData, map[string]uint64, error)
+
+	MarkPersistedMovie(filePath, resultID string, revision uint64)
 }
 
 // PhaseController provides phase execution and dependency-wiring operations
@@ -290,6 +318,8 @@ type PhaseController interface {
 	// Per DEEP-1: moved from *BatchJob — config mutation is a controller concern.
 	SetOperationModeOverride(mode operationmode.OperationMode) error
 
+	SetProfileID(profileID string) error
+
 	// SetPersistError sets the persist error message on the job.
 	// Per DEEP-1: moved from *BatchJob — mutation is a controller concern.
 	SetPersistError(msg string)
@@ -312,69 +342,27 @@ type JobCanceller interface {
 // Handler-oriented composites
 // ---------------------------------------------------------------------------
 
-// EditableJob is the composite interface for movie editing handlers.
-// returned by JobStore.GetJobForEdit for movie_edit and exclude handlers.
-// movie persistence is routed through UpdateMovie, which persists
-// to DB before updating in-memory state — callers no longer call MovieRepo directly.
-type EditableJob interface {
-	JobReader
-	resultstore.MovieLookup
-	JobEditor
-}
-
 // ControlledJob is the composite interface for phase execution handlers.
-// returned by JobStore.GetJobForControl for rescrape, organize,
-// scrape, cancel, and revert handlers.
-// Per DEEP-1: PhaseController now includes SetWorkflow/SetBatchCfg/SetJobStatus/
-// SetOperationModeOverride/SetPersistError (controller mutation methods that
-// were previously on BatchJob).
 type ControlledJob interface {
 	JobReader
-	resultstore.MovieLookup
 	PhaseController
 	JobCanceller
 }
 
 // BatchJobInterface is the unified lifecycle interface for batch jobs.
-// It composes all narrow sub-interfaces (JobReader, MovieLookup, PhaseController,
-// JobCanceller, JobEditor) into a single seam that batch handlers can depend on.
-//
-// Per DEEP-1: API batch handlers depend on this interface instead of juggling
-// separate ControlledJob and EditableJob composites or reaching through *BatchJob
-// directly. The interface encapsulates the full batch job lifecycle: status queries,
-// phase execution, movie editing, rescrape, and cancellation.
-// PhaseController now includes the mutation methods that were previously on
-// BatchJob (SetWorkflow, SetBatchCfg, SetJobStatus, etc.).
-//
-// JobStore.CreateJob returns this interface, and JobStore.GetBatchJob retrieves
-// an existing job as this interface. Handlers that only need a narrow view (e.g.,
-// read-only status, edit-only access) should use the appropriate sub-composite
-// (ControlledJob, EditableJob) via GetJobForControl/GetJobForEdit instead.
 type BatchJobInterface interface {
 	JobReader
-	resultstore.MovieLookup
 	PhaseController
 	JobCanceller
 	JobEditor
 }
 
-// newStandaloneJobFromBatchJob creates a StandaloneJob from a *BatchJob.
-// This is a package-internal helper for tests and the factory that need to
-// construct a StandaloneJob from a concrete *BatchJob.
 func newStandaloneJobFromBatchJob(job *BatchJob) StandaloneJob {
-	a := buildAdapters(job)
 	batchCfg := job.controller.resolveBatchCfg()
-
-	controlledJob := &controlledJobAdapter{
-		JobReader:       a.reader,
-		MovieLookup:     a.movieLookup,
-		PhaseController: a.phaseController,
-		JobCanceller:    a.canceller,
-	}
-	runner := NewJobRunner(controlledJob, batchCfg)
+	runner := NewJobRunner(job, batchCfg)
 
 	return &standaloneJobAdapter{
-		ControlledJob:      controlledJob,
+		ControlledJob:      job,
 		runner:             runner,
 		keepOpenFn:         job.SetKeepOpen,
 		closeBroadcasterFn: job.CloseEventBroadcaster,
@@ -382,265 +370,33 @@ func newStandaloneJobFromBatchJob(job *BatchJob) StandaloneJob {
 }
 
 // StandaloneJob is the composite interface for CLI/TUI usage where no
-// JobStore persistence is needed. It extends ControlledJob with the
-// CLI-specific methods SetRunOptions and Run.
-// Per DEEP-2: callers of CreateStandaloneJob use this interface instead of
-// *BatchJob directly, eliminating the need for passthrough methods on BatchJob.
-// Per DEEP-1: Run/SetRunOptions are on JobRunner, not on BatchJob.
+// JobStore persistence is needed.
 type StandaloneJob interface {
 	ControlledJob
 
-	// SetRunOptions configures the scrape and apply phase options for Run().
 	SetRunOptions(scrapeCfg ScrapePhaseConfig, applyCfg ApplyPhaseConfig)
 
-	// Run executes the configured scrape and apply phases.
+	SetApplyPhaseRuntime(wf workflow.WorkflowInterface, batchCfg BatchJobConfig)
+
 	Run(ctx context.Context) error
 }
 
-// ---------------------------------------------------------------------------
-// Adapter structs
-// ---------------------------------------------------------------------------
-
-// jobReaderImpl satisfies JobReader by composing closures and extracted types.
-// No single extracted type satisfies JobReader — GetID reads from BatchJob,
-// GetStatus requires a 3-lock snapshot, and Subscribe reads from eventBroadcaster.
-// this struct does NOT embed *BatchJob.
-type jobReaderImpl struct {
-	id          string
-	lifecycle   *JobLifecycle
-	results     resultstore.Store
-	snapshotFn  func() *BatchJobStatus           // closure from BatchJob
-	subscribeFn func() JobEventSubscriber        // closure from BatchJob
-	resultsFn   func() []resultstore.MovieResult // closure from ResultTracker.GetResults
-}
-
-func (jr *jobReaderImpl) GetID() string                  { return jr.id }
-func (jr *jobReaderImpl) GetJobStatus() models.JobStatus { return jr.lifecycle.GetJobStatus() }
-func (jr *jobReaderImpl) GetCurrentPhase() string        { return jr.lifecycle.CurrentPhase() }
-func (jr *jobReaderImpl) GetStatus() *BatchJobStatus     { return jr.snapshotFn() }
-func (jr *jobReaderImpl) GetMovieResult(filePath string) (*resultstore.MovieResult, error) {
-	return jr.results.GetMovieResult(filePath)
-}
-func (jr *jobReaderImpl) GetResults() []resultstore.MovieResult { return jr.resultsFn() }
-func (jr *jobReaderImpl) Subscribe() JobEventSubscriber         { return jr.subscribeFn() }
-
-// jobEditorImpl satisfies JobEditor by composing a resultstore.Store,
-// JobLifecycle, and PosterEditor. ExcludeFile crosses the results/lifecycle
-// boundary — it cannot delegate to any single embedded type.
-// Per the result-store extraction: the former updater/accessor/tracker fields
-// are consolidated into a single resultstore.Store (Store covers ResultUpdater,
-// ResultMapAccessor, and MovieLookup).
-// poster DB persistence is handled by PosterEditor, not by this adapter.
-type jobEditorImpl struct {
-	store        resultstore.Store
-	lifecycle    *JobLifecycle
-	posterEditor *PosterEditor
-	movieRepo    database.MovieRepositoryInterface
-	actressRepo  database.ActressRepositoryInterface
-	editorOnce   sync.Once // guards lazy default-editor construction (race-safe)
-}
-
-// UpdateMovie applies the whole-movie save to the TARGET file only, but
-// serialized under the family's keyed edit lock so it can never interleave
-// with a parallel family op on the same movie (D1). DB legs (movie upsert
-// before actress renames) commit transactionally when the store wires the
-// EditCommitter seam (D4); failures roll ALL back including the envelope.
-//
-// Prefer UpdateMovieFamily from handlers that hold a movieID: one
-// acquisition across all parts.
-func (je *jobEditorImpl) UpdateMovie(ctx context.Context, filePath string, movie *models.Movie) error {
-	return je.editor().UpdateMovieSingle(ctx, filePath, movie)
-}
-
-// UpdateMovieFamily applies the save to EVERY file of the movie family under
-// one acquisition of the family key (D1).
-func (je *jobEditorImpl) UpdateMovieFamily(ctx context.Context, movieID, resultID string, movie *models.Movie, opts FamilySaveOptions) error {
-	return je.editor().UpdateMovieFamily(ctx, movieID, resultID, movie, opts)
-}
-
-// UpdateMovieFamilyWithEcho forwards the in-key echo variant (audit F-R15-1).
-func (je *jobEditorImpl) UpdateMovieFamilyWithEcho(ctx context.Context, movieID, resultID string, movie *models.Movie, opts FamilySaveOptions) (*uint64, map[string]uint64, error) {
-	return je.editor().UpdateMovieFamilyWithEcho(ctx, movieID, resultID, movie, opts)
-}
-
-// ExcludeFile marks a file as excluded from the job and, if all files are excluded,
-// cancels the job. Cancel() is safe to call even if the job has already transitioned
-// to a terminal state (Completed, Cancelled, Failed), because cancelAndMarkCancelled
-// has a cancelled bool guard that makes it a no-op on repeated or post-terminal calls.
-func (je *jobEditorImpl) ExcludeFile(filePath string) {
-	je.store.MarkExcluded(filePath)
-
-	je.lifecycle.mu.RLock()
-	status := je.lifecycle.Status
-	je.lifecycle.mu.RUnlock()
-
-	// Only cancel a job still in flight (Pending/Running). A job that already
-	// reached a terminal success state (Completed/Organized) must not be
-	// clobbered by Cancel when its last file is excluded. This mirrors the
-	// explicit Pending/Running guard in BatchJob.ExcludeFile (batch_job.go) —
-	// do NOT reuse isJobTransitioned here, whose gone-check semantics exclude
-	// Organized and would let an Organized job be cancelled.
-	if je.store.IsAllExcluded() &&
-		(status == models.JobStatusPending || status == models.JobStatusRunning) {
-		je.lifecycle.Cancel()
-		return
-	}
-}
-
-func (je *jobEditorImpl) UpdatePosterCrop(movieID string, croppedURL string, bounds *models.CropBounds, sourceFull bool) error {
-	return je.editor().UpdatePosterCrop(movieID, croppedURL, bounds, sourceFull)
-}
-
-func (je *jobEditorImpl) UpdatePosterFromURL(ctx context.Context, movieID string, posterURL string, croppedURL string) error {
-	return je.editor().UpdatePosterFromURL(ctx, movieID, posterURL, croppedURL)
-}
-
-// editor returns a non-nil PosterEditor — tests constructing jobEditorImpl
-// by hand (without the batch job wiring) must not segfault on a nil
-// posterEditor. The zero-deps editor still serializes edits correctly.
-func (je *jobEditorImpl) editor() *PosterEditor {
-	je.editorOnce.Do(func() {
-		if je.posterEditor == nil {
-			pe := NewPosterEditor(je.store, je.store, je.movieRepo)
-			pe.attachEnv(&posterEditEnv{lifecycle: je.lifecycle, actressRepo: je.actressRepo})
-			je.posterEditor = pe
-		}
-	})
-	return je.posterEditor
-}
-
-// ApplyFieldOverride applies one field cherry-pick under the family's
-// keyed edit lock — the retired per-resultID mutex could not serialize
-// against a concurrent PATCH on a sibling part sharing the movie row (D1).
-// Semantics mirror the original Javinizer "Replace" button.
-//
-//	$cache:findData[$cache:index].Data.($prop.Name) = $prop.Value
-//	$cache:findData[$cache:index].Selected.($prop.Name) = $source
-func (je *jobEditorImpl) ApplyFieldOverride(ctx context.Context, resultID, fieldKey, source string) (*resultstore.MovieResult, *resultstore.ProvenanceData, error) {
-	result, prov, _, err := je.ApplyFieldOverrideWithRevisions(ctx, resultID, fieldKey, source)
-	return result, prov, err
-}
-
-func (je *jobEditorImpl) ApplyFieldOverrideWithRevisions(ctx context.Context, resultID, fieldKey, source string) (*resultstore.MovieResult, *resultstore.ProvenanceData, map[string]uint64, error) {
-	result, _, found := je.store.GetFileResultByResultID(resultID)
-	movieID := resultID
-	if found && result != nil && result.FileMatchInfo.MovieID != "" {
-		movieID = result.FileMatchInfo.MovieID
-	}
-	return je.editor().ApplyFieldOverrideWithRevisions(ctx, resultID, movieID, fieldKey, source)
-}
-
-// ExcludeMovieFamily excludes every part of the movie family as ONE admitted
-// editor operation: keyed lock, envelope flip committed alongside the
-// exclusion state, then the legacy all-excluded auto-cancel.
-func (je *jobEditorImpl) ExcludeMovieFamily(ctx context.Context, movieID string) error {
-	return je.editor().ExcludeMovieFamily(ctx, movieID)
-}
-
-// WithMovieEditLock exposes the keyed section for handler-composed ops (crop
-// measure + commit under one key; D1 handler flow).
-func (je *jobEditorImpl) WithMovieEditLock(movieID string, fn func(m *LockedMovieOps) error) error {
-	return je.editor().WithMovieEditLock(movieID, fn)
-}
-
-// editableJobAdapter satisfies EditableJob by composing jobReaderImpl,
-// resultstore.MovieLookup, and jobEditorImpl. genuinely decomposed —
-// no *BatchJob embedding.
-type editableJobAdapter struct {
-	JobReader
-	resultstore.MovieLookup
-	JobEditor
-}
-
-// phaseControllerImpl satisfies PhaseController using closures from BatchJob.
-// replaces *BatchJob embedding in controlledJobAdapter,
-// eliminating the direct dependency on *BatchJob for the control path.
-type phaseControllerImpl struct {
-	startScrape      func(ctx context.Context, files []string, cfg ScrapePhaseConfig) error
-	startApply       func(ctx context.Context, cfg ApplyPhaseConfig) error
-	wait             func() error
-	rescrape         func(ctx context.Context, cmd RescrapeCmd) (*RescrapeResult, error)
-	setWorkflow      func(wf workflow.WorkflowInterface)
-	setBatchCfg      func(cfg BatchJobConfig)
-	setJobStatus     func(status models.JobStatus)
-	setOperationMode func(mode operationmode.OperationMode) error
-	setPersistError  func(msg string)
-}
-
-func (pc *phaseControllerImpl) StartScrape(ctx context.Context, files []string, cfg ScrapePhaseConfig) error {
-	return pc.startScrape(ctx, files, cfg)
-}
-func (pc *phaseControllerImpl) StartApply(ctx context.Context, cfg ApplyPhaseConfig) error {
-	return pc.startApply(ctx, cfg)
-}
-func (pc *phaseControllerImpl) Wait() error { return pc.wait() }
-func (pc *phaseControllerImpl) Rescrape(ctx context.Context, cmd RescrapeCmd) (*RescrapeResult, error) {
-	return pc.rescrape(ctx, cmd)
-}
-func (pc *phaseControllerImpl) SetWorkflow(wf workflow.WorkflowInterface) { pc.setWorkflow(wf) }
-func (pc *phaseControllerImpl) SetBatchCfg(cfg BatchJobConfig)            { pc.setBatchCfg(cfg) }
-func (pc *phaseControllerImpl) SetJobStatus(status models.JobStatus)      { pc.setJobStatus(status) }
-func (pc *phaseControllerImpl) SetOperationModeOverride(mode operationmode.OperationMode) error {
-	return pc.setOperationMode(mode)
-}
-func (pc *phaseControllerImpl) SetPersistError(msg string) { pc.setPersistError(msg) }
-
-// controlledJobAdapter satisfies ControlledJob by composing jobReaderImpl,
-// resultstore.MovieLookup, phaseControllerImpl, and JobLifecycle.
-// fully decomposed — no *BatchJob embedding.
-// Per DEEP-1: PhaseController now includes SetWorkflow/SetBatchCfg/SetJobStatus/etc.
-type controlledJobAdapter struct {
-	JobReader
-	resultstore.MovieLookup
-	PhaseController
-	JobCanceller
-}
-
-// batchJobAdapter satisfies BatchJobInterface by composing all five narrow
-// sub-interfaces. Per DEEP-1: this is the unified adapter
-// returned by JobStore.CreateJob and JobStore.GetBatchJob, giving API handlers a
-// single seam for the full batch job lifecycle.
-// Per DEEP-1: PhaseController now includes mutation methods (SetWorkflow,
-// SetBatchCfg, SetJobStatus, etc.) that were previously on BatchJob.
-type batchJobAdapter struct {
-	results resultstore.Store
-	JobReader
-	resultstore.MovieLookup
-	PhaseController
-	JobCanceller
-	JobEditor
-}
-
-// MarkPersistedMovie records a successful repository read on the unchanged live result.
-func (a *batchJobAdapter) MarkPersistedMovie(filePath, resultID string, revision uint64) {
-	if marker, ok := a.results.(interface{ MarkPersistedMovie(string, string, uint64) }); ok {
-		marker.MarkPersistedMovie(filePath, resultID, revision)
-	}
-}
-
-// standaloneJobAdapter satisfies StandaloneJob by composing ControlledJob
-// with a *JobRunner for CLI-specific methods (SetRunOptions, Run).
-// Per DEEP-1: holds a *JobRunner directly instead of closing over *BatchJob methods.
-// Run/SetRunOptions orchestration belongs on JobRunner, not on the state container.
-// The adapter also manages the event broadcaster lifecycle (SetKeepOpen before
-// Run, CloseEventBroadcaster after).
-// Per N-7: validateWFFn removed — jobController.StartScrape/StartApply already
-// validate resolveWF(), making the pre-Run validation redundant on the happy path.
 type standaloneJobAdapter struct {
 	ControlledJob
 	runner             *JobRunner
-	keepOpenFn         func(bool) // SetKeepOpen on the underlying BatchJob's event source
-	closeBroadcasterFn func()     // CloseEventBroadcaster on the underlying BatchJob's event source
+	keepOpenFn         func(bool)
+	closeBroadcasterFn func()
 }
 
 func (s *standaloneJobAdapter) SetRunOptions(scrapeCfg ScrapePhaseConfig, applyCfg ApplyPhaseConfig) {
 	s.runner.SetRunOptions(scrapeCfg, applyCfg)
 }
 
+func (s *standaloneJobAdapter) SetApplyPhaseRuntime(wf workflow.WorkflowInterface, batchCfg BatchJobConfig) {
+	s.runner.SetApplyPhaseRuntime(wf, batchCfg)
+}
+
 func (s *standaloneJobAdapter) Run(ctx context.Context) error {
-	// Per N-7: validateWFFn removed — jobController.StartScrape/StartApply already
-	// validate resolveWF() and return an appropriate error. No need to duplicate
-	// the check here on the happy path.
 	if s.keepOpenFn != nil {
 		s.keepOpenFn(true)
 	}
@@ -651,15 +407,16 @@ func (s *standaloneJobAdapter) Run(ctx context.Context) error {
 	return err
 }
 
-// Compile-time assertions for adapters and extracted types.
 var (
-	_ JobReader         = (*jobReaderImpl)(nil)
-	_ JobEditor         = (*jobEditorImpl)(nil)
-	_ EditableJob       = (*editableJobAdapter)(nil)
-	_ ControlledJob     = (*controlledJobAdapter)(nil)
-	_ BatchJobInterface = (*batchJobAdapter)(nil)
-	_ StandaloneJob     = (*standaloneJobAdapter)(nil)
+	_ JobReader         = (*BatchJob)(nil)
+	_ JobEditor         = (*BatchJob)(nil)
+	_ PhaseController   = (*BatchJob)(nil)
+	_ PhaseController   = (*jobController)(nil)
+	_ JobCanceller      = (*BatchJob)(nil)
 	_ JobCanceller      = (*JobLifecycle)(nil)
+	_ ControlledJob     = (*BatchJob)(nil)
+	_ BatchJobInterface = (*BatchJob)(nil)
+	_ StandaloneJob     = (*standaloneJobAdapter)(nil)
 )
 
 // ---------------------------------------------------------------------------
@@ -732,6 +489,9 @@ type ApplyPhaseConfig struct {
 	ApplyGenerationRef     *uint64  // Set to the actual lifecycle generation before apply starts
 
 	ExpectedApplyGeneration *uint64 // Optional retry fence checked atomically with the lifecycle launch claim
+	ExpectedProfileID       *string // Optional profile fence checked atomically with the lifecycle launch claim
+	Workflow                workflow.WorkflowInterface
+	BatchCfg                *BatchJobConfig
 
 	// Job-level config applied before apply starts
 	OperationModeOverride operationmode.OperationMode // resolved at factory boundary

@@ -58,7 +58,6 @@ func TestRescrapeSinglePersistFailureIsWarned(t *testing.T) {
 	orch := NewRescrapeOrchestrator(RescrapeDeps{
 		JobStore:  &excludeEdgeStore{job: mockJob},
 		WfFactory: staticWfFactory{},
-		Factory:   minimalFactory{},
 		Persist:   failingPersist{err: errors.New("disk read-only")},
 	})
 	out, err := orch.Rescrape(context.Background(), "job-9", "MV-9", "/f/mv9.mp4", &contracts.BatchRescrapeRequest{})
@@ -85,7 +84,6 @@ func TestRescrapeSingleFinalizesOnlyAfterPersist(t *testing.T) {
 		orch := NewRescrapeOrchestrator(RescrapeDeps{
 			JobStore:  &excludeEdgeStore{job: mockJob},
 			WfFactory: staticWfFactory{},
-			Factory:   minimalFactory{},
 			Persist:   &excludeEdgeStore{},
 		})
 		out, err := orch.Rescrape(context.Background(), "job-9", "MV-9", "/f/mv9.mp4", &contracts.BatchRescrapeRequest{})
@@ -102,7 +100,6 @@ func TestRescrapeSingleFinalizesOnlyAfterPersist(t *testing.T) {
 		orch := NewRescrapeOrchestrator(RescrapeDeps{
 			JobStore:  &excludeEdgeStore{job: mockJob},
 			WfFactory: staticWfFactory{},
-			Factory:   minimalFactory{},
 			Persist:   failingPersist{err: errors.New("disk read-only")},
 		})
 		out, err := orch.Rescrape(context.Background(), "job-9", "MV-9", "/f/mv9.mp4", &contracts.BatchRescrapeRequest{})
@@ -123,7 +120,7 @@ func TestProcessBulkRescrapeMovie_CarriesHandle(t *testing.T) {
 		Movie:          &models.Movie{ID: "MV-H1"},
 		PosterRecovery: worker.NewRescapeRecoveryHandle(func() { handleFired = true }),
 	}, nil)
-	out, rec := processBulkRescrapeMovie(context.Background(), "MV-H1", mockJob, &contracts.BatchRescrapeRequest{}, minimalFactory{})
+	out, rec := processBulkRescrapeMovie(context.Background(), "MV-H1", mockJob, &contracts.BatchRescrapeRequest{})
 	require.Equal(t, models.RescrapeStatusSuccess, out.Status)
 	require.NotNil(t, rec, "handle must ride out of the per-movie conversion")
 	assert.False(t, handleFired)
@@ -142,7 +139,6 @@ func TestBulkRescrapeRecoveryHandlesFinalizeByPersistOutcome(t *testing.T) {
 		orch := NewRescrapeOrchestrator(RescrapeDeps{
 			JobStore:  &excludeEdgeStore{job: mockJob},
 			WfFactory: staticWfFactory{},
-			Factory:   minimalFactory{},
 			Persist:   &excludeEdgeStore{},
 		})
 		out, err := orch.BulkRescrape(context.Background(), "job-9", []string{"MV-1", "MV-2"}, &contracts.BatchRescrapeRequest{})
@@ -162,7 +158,6 @@ func TestBulkRescrapeRecoveryHandlesFinalizeByPersistOutcome(t *testing.T) {
 		orch := NewRescrapeOrchestrator(RescrapeDeps{
 			JobStore:  &excludeEdgeStore{job: mockJob},
 			WfFactory: staticWfFactory{},
-			Factory:   minimalFactory{},
 			Persist:   failingPersist{err: errors.New("disk read-only")},
 		})
 		out, err := orch.BulkRescrape(context.Background(), "job-9", []string{"MV-1"}, &contracts.BatchRescrapeRequest{})
@@ -179,7 +174,6 @@ func TestRescrapeBulkPersistFailureIsWarned(t *testing.T) {
 	orch := NewRescrapeOrchestrator(RescrapeDeps{
 		JobStore:  &excludeEdgeStore{job: mockJob},
 		WfFactory: staticWfFactory{},
-		Factory:   minimalFactory{},
 		Persist:   failingPersist{err: errors.New("disk read-only")},
 	})
 	// Empty movie list: pool runs zero items; the persist still runs and warns.
@@ -203,7 +197,7 @@ func TestPromoteRollbackWarnsWhenUnparkRenameFails(t *testing.T) {
 	seedPosterPair(t, mem, dir, "PID-U2")
 	seedPosterPair(t, mem, dir, "ST-U2")
 	fs := &brokenFS{Fs: mem, failRenameAt: map[int]bool{3: true, 4: true}}
-	_, err := promoteStagedPosterPair(fs, "", "JOB-U2", "ST-U2", "PID-U2")
+	_, err := poster.PromoteStagedPair(fs, "", "JOB-U2", "ST-U2", "PID-U2")
 	require.ErrorContains(t, err, "park previous poster")
 }
 
@@ -212,11 +206,13 @@ func TestPromoteRollbackWarnsWhenUnparkRenameFails(t *testing.T) {
 func TestPosterCrop_CommitFailureRestoresBackup(t *testing.T) {
 	deps, job, router := cropJobFixture(t, "CROPE-5")
 	emptyStore := resultstore.New(0, nil)
-	pe := worker.NewPosterEditor(emptyStore, emptyStore, nil)
+	pe := worker.NewPosterEditor(emptyStore, nil)
 	var captured *worker.LockedMovieOps
 	_ = pe.WithMovieEditLock("CROPE-5", func(m *worker.LockedMovieOps) error { captured = m; return nil })
 
 	mockJob := workermocks.NewMockBatchJobInterface(t)
+	mockJob.EXPECT().GetProfileID().Return("").Maybe()
+	mockJob.EXPECT().GetTempDir().Return("").Maybe()
 	mockJob.EXPECT().GetFileResultByResultID("CROPE-5").Return(&resultstore.MovieResult{
 		FileMatchInfo: models.FileMatchInfo{Path: "/path/to/CROPE-5.mp4", MovieID: "CROPE-5"},
 		Movie:         &models.Movie{ID: "CROPE-5"},
@@ -369,7 +365,7 @@ func fromURLFixtureRealJob(t *testing.T, movieID string) (*coreDepsOut, *worker.
 	}))
 	t.Cleanup(imgSrv.Close)
 
-	job.ResultsWriter().UpdateFileResult("/path/to/"+movieID+".mp4", &resultstore.MovieResult{
+	job.Results().UpdateFileResult("/path/to/"+movieID+".mp4", &resultstore.MovieResult{
 		ResultID:      movieID,
 		FileMatchInfo: models.FileMatchInfo{Path: "/path/to/" + movieID + ".mp4", MovieID: movieID},
 		Movie:         &models.Movie{ID: movieID},

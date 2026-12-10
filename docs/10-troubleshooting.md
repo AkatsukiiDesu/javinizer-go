@@ -110,8 +110,8 @@ sqlite3 data/javinizer.db ".recover" | sqlite3 data/javinizer-recovered.db
 
 ```yaml
 scrapers:
-  timeout_seconds: 60          # HTTP client timeout per request (1–300, default 30)
-  request_timeout_seconds: 300 # Overall request timeout (1–600, default 180); raise above the default for slow multi-scraper chains
+  timeout_seconds: 60          # HTTP client timeout per request for every scraper (1–300, default 30); a scraper's own `timeout` overrides it
+  request_timeout_seconds: 300 # Time allowed for all scrapers to answer for one movie (1–600, default 180); raise above the default for slow multi-scraper chains
   browser:
     timeout: 60                # Browser-mode page timeout (default 30)
 ```
@@ -504,7 +504,7 @@ output:
 **Problem**: Metadata fetching takes too long
 
 **Solutions**:
-- Reuse the database cache — already-scraped IDs are not re-fetched unless you pass `--force` (`scrape`) or `--force-refresh` (`sort`)
+- Reuse the database cache — already-scraped IDs are not re-fetched unless you pass `--force` (`scrape`) or `--force-refresh` (`sort`). A source URL is always fetched, because it names the page you want.
 - Enable only the scrapers you need: trim `scrapers.priority` in `config.yaml`, or pass a subset per run with `--scrapers r18dev,dmm`
 - Check your network connection and proxy/FlareSolverr setup (Cloudflare-protected sites require FlareSolverr)
 - Consider scraper reliability (R18.dev is usually faster than browser-driven scrapers)

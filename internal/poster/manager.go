@@ -27,7 +27,11 @@ import (
 )
 
 // maxPosterSize is the maximum allowed poster download size (50 MB).
-const maxPosterSize = 50 << 20
+const (
+	maxPosterSize              = 50 << 20
+	posterDownloadMaxRetries   = 2
+	posterDownloadInitialDelay = 100 * time.Millisecond
+)
 
 // cropResult holds the paths and URL produced by a crop or download
 // operation.
@@ -58,12 +62,6 @@ type PosterManagerInterface interface {
 	// DownloadFromURL downloads an image from rawURL and creates both a
 	// full-size and a cropped poster file.
 	DownloadFromURL(ctx context.Context, jobID, posterID, rawURL, userAgent, referer string) (*cropResult, error)
-	// SnapshotAssets captures the (jobID, posterID) asset pair for later
-	// compensation (POSTER-WRITE-HARDENING P2).
-	SnapshotAssets(jobID, posterID string) (*PosterAssetSnapshot, error)
-	// RestoreAssets returns the pair to its snapshot state, removing any
-	// legs created after the snapshot.
-	RestoreAssets(snap *PosterAssetSnapshot) error
 	// StagePosterDownload downloads a poster to a unique staged identity
 	// (network, unlocked — never call under an edit lock).
 	StagePosterDownload(ctx context.Context, req StagePosterRequest) (*StagedPoster, error)
@@ -172,63 +170,15 @@ func (pm *PosterManager) DownloadFromURL(ctx context.Context, jobID, posterID, r
 
 	tempPosterDir, tempFullPath, tempCroppedPath := target.dir, target.fullPath, target.croppedPath
 
-	// Build HTTP request.
-	downloadReq, err := http.NewRequestWithContext(ctx, "GET", rawURL, nil)
+	tempDownloadPath, err := pm.fetchPosterToTemp(ctx, rawURL, userAgent, referer, tempPosterDir, posterID)
 	if err != nil {
-		return nil, fmt.Errorf("invalid URL: %w", err)
-	}
-	if userAgent != "" {
-		downloadReq.Header.Set("User-Agent", userAgent)
-	}
-	downloadReq.Header.Set("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
-	if referer != "" {
-		downloadReq.Header.Set("Referer", referer)
-	} else if parsed, parseErr := url.Parse(rawURL); parseErr == nil && parsed.Host != "" {
-		downloadReq.Header.Set("Referer", parsed.Scheme+"://"+parsed.Host+"/")
-	}
-
-	resp, err := pm.httpClient.Do(downloadReq)
-	if err != nil {
-		return nil, fmt.Errorf("failed to download image: %w", err)
-	}
-	defer func() { _ = drainAndClose(resp.Body) }()
-
-	if pm.idleTimeout > 0 {
-		resp.Body = downloader.NewStallReader(resp.Body, pm.idleTimeout, ctx)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("image download failed with status %d", resp.StatusCode)
-	}
-
-	// Write to a temp file first, then rename to the final path.
-	tmpFile, err := afero.TempFile(pm.fs, tempPosterDir, posterID+"-full-*.tmp")
-	if err != nil {
-		return nil, fmt.Errorf("failed to create temp file: %w", err)
-	}
-	tempDownloadPath := tmpFile.Name()
-
-	written, err := io.Copy(tmpFile, io.LimitReader(resp.Body, maxPosterSize+1))
-	closeErr := tmpFile.Close()
-	if err != nil {
-		_ = pm.fs.Remove(tempDownloadPath)
-		return nil, fmt.Errorf("failed to write image: %w", err)
-	}
-	if closeErr != nil {
-		_ = pm.fs.Remove(tempDownloadPath)
-		return nil, fmt.Errorf("failed to close temp file: %w", closeErr)
-	}
-
-	// Check if the response was truncated (exceeded the size limit).
-	if written >= maxPosterSize+1 {
-		_ = pm.fs.Remove(tempDownloadPath)
-		return nil, fmt.Errorf("image too large (max 50 MB)")
+		return nil, err
 	}
 
 	// audit F-R3-2b: park PRE-EXISTING canonical legs before overwriting — a
 	// failed download must restore the committed state's bytes, not destroy
 	// them (a 200-but-undecodable body previously deleted a healthy pair).
-	fullParked := tempFullPath + ".dlbak"
+	fullParked := uniqueStagedSibling(tempFullPath, "dlbak")
 	hadFull := false
 	if _, stErr := pm.fs.Stat(tempFullPath); stErr == nil {
 		if rnErr := pm.fs.Rename(tempFullPath, fullParked); rnErr != nil {
@@ -254,7 +204,7 @@ func (pm *PosterManager) DownloadFromURL(ctx context.Context, jobID, posterID, r
 		return nil, fmt.Errorf("failed to finalize image download: %w", err)
 	}
 
-	cropParked := tempCroppedPath + ".dlbak"
+	cropParked := uniqueStagedSibling(tempCroppedPath, "dlbak")
 	hadCrop := false
 	if _, stErr := pm.fs.Stat(tempCroppedPath); stErr == nil {
 		if rnErr := pm.fs.Rename(tempCroppedPath, cropParked); rnErr != nil {
@@ -318,6 +268,8 @@ func (pm *PosterManager) DownloadFromURL(ctx context.Context, jobID, posterID, r
 		}
 	}
 
+	sourceWidth, sourceHeight, _ := imageutil.ImageDimensions(pm.fs, tempFullPath)
+
 	croppedURL := fmt.Sprintf("/api/v1/temp/posters/%s/%s.jpg?v=%d", url.PathEscape(jobID), url.PathEscape(posterID), time.Now().UnixMilli())
 
 	success = true
@@ -326,9 +278,100 @@ func (pm *PosterManager) DownloadFromURL(ctx context.Context, jobID, posterID, r
 		FullPath:          tempFullPath,
 		CroppedURL:        croppedURL,
 		SourceFull:        true,
+		SourceWidth:       sourceWidth,
+		SourceHeight:      sourceHeight,
 		SourceRevision:    identity.Revision,
 		SourceFingerprint: identity.Fingerprint,
 	}, nil
+}
+
+func (pm *PosterManager) fetchPosterToTemp(ctx context.Context, rawURL, userAgent, referer, tempPosterDir, posterID string) (string, error) {
+	for attempt := 0; ; attempt++ {
+		tempPath, retryable, err := pm.fetchPosterAttempt(ctx, rawURL, userAgent, referer, tempPosterDir, posterID)
+		if err == nil {
+			return tempPath, nil
+		}
+		if !retryable || attempt >= posterDownloadMaxRetries || ctx.Err() != nil {
+			return "", err
+		}
+		delay := posterDownloadInitialDelay * time.Duration(1<<uint(attempt))
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func (pm *PosterManager) fetchPosterAttempt(ctx context.Context, rawURL, userAgent, referer, tempPosterDir, posterID string) (string, bool, error) {
+	downloadReq, err := http.NewRequestWithContext(ctx, "GET", rawURL, nil)
+	if err != nil {
+		return "", false, fmt.Errorf("invalid URL: %w", err)
+	}
+	if userAgent != "" {
+		downloadReq.Header.Set("User-Agent", userAgent)
+	}
+	downloadReq.Header.Set("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
+	if resolvedReferer := httpclientiface.ResolveMediaReferer(rawURL, referer); resolvedReferer != "" {
+		downloadReq.Header.Set("Referer", resolvedReferer)
+	}
+
+	resp, err := pm.httpClient.Do(downloadReq)
+	if err != nil {
+		return "", downloader.IsRetryableError(err), fmt.Errorf("failed to download image: %w", err)
+	}
+	defer func() { _ = drainAndClose(resp.Body) }()
+
+	var stallBody *downloader.StallReader
+	if pm.idleTimeout > 0 {
+		stallBody = downloader.NewStallReader(resp.Body, pm.idleTimeout, ctx)
+		resp.Body = stallBody
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return "", downloader.IsRetryableStatusCode(resp.StatusCode), fmt.Errorf("image download failed with status %d", resp.StatusCode)
+	}
+
+	tmpFile, err := afero.TempFile(pm.fs, tempPosterDir, posterID+"-full-*.tmp")
+	if err != nil {
+		return "", false, fmt.Errorf("failed to create temp file: %w", err)
+	}
+	tempDownloadPath := tmpFile.Name()
+
+	written, err := io.Copy(tmpFile, io.LimitReader(resp.Body, maxPosterSize+1))
+	closeErr := tmpFile.Close()
+	if stallBody != nil && err == nil && written < maxPosterSize+1 {
+		stallBody.Disarm()
+	}
+	if err != nil {
+		_ = pm.fs.Remove(tempDownloadPath)
+		return "", downloader.IsRetryableError(err), fmt.Errorf("failed to write image: %w", err)
+	}
+	if closeErr != nil {
+		_ = pm.fs.Remove(tempDownloadPath)
+		return "", false, fmt.Errorf("failed to close temp file: %w", closeErr)
+	}
+
+	if written >= maxPosterSize+1 {
+		_ = pm.fs.Remove(tempDownloadPath)
+		return "", false, fmt.Errorf("image too large (max 50 MB)")
+	}
+	if written == 0 {
+		_ = pm.fs.Remove(tempDownloadPath)
+		return "", true, fmt.Errorf("downloaded empty poster image (0 bytes)")
+	}
+	if resp.ContentLength > 0 && written != resp.ContentLength {
+		_ = pm.fs.Remove(tempDownloadPath)
+		return "", true, fmt.Errorf("downloaded poster image truncated (%d of %d bytes)", written, resp.ContentLength)
+	}
+	if err := downloader.ValidateMediaFile(pm.fs, tempDownloadPath, resp.Header.Get("Content-Type"), posterID); err != nil {
+		_ = pm.fs.Remove(tempDownloadPath)
+		return "", false, err
+	}
+
+	return tempDownloadPath, false, nil
 }
 
 type manualCropSource struct {

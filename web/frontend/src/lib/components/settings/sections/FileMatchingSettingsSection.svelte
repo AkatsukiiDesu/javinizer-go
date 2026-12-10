@@ -1,18 +1,21 @@
 <script lang="ts">
 	import * as m from '$lib/paraglide/messages';
 	import SettingsSection from '$lib/components/settings/SettingsSection.svelte';
+	import type { Snippet } from 'svelte';
 	import type { SettingsConfig } from '$lib/api/types';
 
 	interface Props {
 		config: SettingsConfig;
 		inputClass: string;
-	selectClass: string;
+		selectClass: string;
+		badgeText?: string;
+		headerActions?: Snippet;
 	}
 
-	let { config, inputClass, selectClass }: Props = $props();
+	let { config, inputClass, selectClass, badgeText, headerActions }: Props = $props();
 </script>
 
-<SettingsSection title={m.settings_file_matching_title()} description={m.settings_file_matching_desc()} defaultExpanded={false}>
+<SettingsSection title={m.settings_file_matching_title()} description={m.settings_file_matching_desc()} defaultExpanded={false} {badgeText} {headerActions}>
 	<div class="space-y-4">
 		<div>
 			<label class="block text-sm font-medium mb-2" for="file-extensions">{m.settings_file_matching_extensions_label()}</label>
@@ -23,7 +26,8 @@
 				onchange={(e) => {
 					config.file_matching.extensions = e.currentTarget.value
 						.split(',')
-						.map((s) => s.trim());
+						.map((s) => s.trim())
+						.filter((s) => s.length > 0);
 				}}
 				class={inputClass}
 				placeholder=".mp4, .mkv, .avi"

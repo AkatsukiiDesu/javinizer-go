@@ -3,7 +3,6 @@ package core
 import (
 	"fmt"
 	"sync"
-	"time"
 
 	"github.com/javinizer/javinizer-go/internal/commandutil"
 	"github.com/javinizer/javinizer-go/internal/config"
@@ -12,7 +11,6 @@ import (
 	"github.com/javinizer/javinizer-go/internal/matcher"
 	"github.com/javinizer/javinizer-go/internal/poster"
 	"github.com/javinizer/javinizer-go/internal/scraperutil"
-	"github.com/javinizer/javinizer-go/internal/ssrf"
 	"github.com/javinizer/javinizer-go/internal/worker"
 	"github.com/javinizer/javinizer-go/internal/workflow"
 )
@@ -91,10 +89,9 @@ func (lv *lazyValue) Invalidate() {
 // through APIRuntime methods.
 //
 // Lock ordering: reloadMu → CoreDeps.mu (and reloadMu → lazyValue.mu,
-// reloadMu → RuntimeState.mu). apiMu protects only the Runtime pointer and
-// is never acquired while holding reloadMu, so the two lock domains do not
-// interact. Never hold CoreDeps.mu while acquiring reloadMu, or deadlock
-// may result.
+// reloadMu → apiMu, reloadMu → RuntimeState.mu). apiMu is a leaf lock that
+// protects only the Runtime pointer and never acquires another lock. Never
+// hold CoreDeps.mu while acquiring reloadMu, or deadlock may result.
 type APIRuntime struct {
 	deps *APIDeps
 
@@ -144,6 +141,9 @@ type APIRuntime struct {
 	// jobs and phase configurations. Nil until first access; niled on config
 	// reload so the next call rebuilds from fresh config/matcher/posterGen.
 	batchJobFactory *lazyValue
+
+	profileCacheMu   sync.RWMutex
+	profileSnapshots map[string]*profileSnapshotEntry
 
 	// Runtime holds the mutable server runtime components (WebSocket hub, etc.).
 	Runtime *RuntimeState
@@ -253,11 +253,17 @@ func (r *APIRuntime) GetRuntime() *RuntimeState {
 // factory accessors on this type so a snapshot's factory is always built from
 // the snapshot's own cfg/registry rather than a fresher CoreDeps.
 type RuntimeSnapshot struct {
-	rt       *APIRuntime
-	cfg      *config.Config
-	registry *scraperutil.ScraperRegistry
-	apiCfg   APIConfig
-	gen      uint64
+	rt                     *APIRuntime
+	cfg                    *config.Config
+	registry               *scraperutil.ScraperRegistry
+	apiCfg                 APIConfig
+	gen                    uint64
+	profileID              string
+	profileName            string
+	profileDestDir         string
+	profileWorkflowFactory *workflow.WorkflowFactory
+	profileBatchJobFactory worker.BatchJobFactoryInterface
+	profilePosterManager   poster.PosterManagerInterface
 }
 
 // Config returns the application config captured in this snapshot.
@@ -306,6 +312,12 @@ func (r *APIRuntime) Snapshot() *RuntimeSnapshot {
 // rebuild only happens on a request that straddles a reload (rare), so the perf
 // cost is bounded.
 func (s *RuntimeSnapshot) WorkflowFactory() (*workflow.WorkflowFactory, error) {
+	if s.profileID != "" {
+		if s.profileWorkflowFactory == nil {
+			return nil, fmt.Errorf("workflow factory not available — check profile config and registry")
+		}
+		return s.profileWorkflowFactory, nil
+	}
 	r := s.rt
 	r.reloadMu.RLock()
 	sameEpoch := r.reloadGen == s.gen
@@ -396,6 +408,9 @@ func newMatcherFromAPIConfig(apiCfg APIConfig) matcher.MatcherInterface {
 // the current-epoch lazy build path (buildBatchJobFactoryLocked), which is always
 // up-to-date by definition.
 func (s *RuntimeSnapshot) BatchJobFactory() worker.BatchJobFactoryInterface {
+	if s.profileID != "" {
+		return s.profileBatchJobFactory
+	}
 	r := s.rt
 	r.reloadMu.RLock()
 	sameEpoch := r.reloadGen == s.gen
@@ -416,14 +431,13 @@ func (s *RuntimeSnapshot) BatchJobFactory() worker.BatchJobFactoryInterface {
 	// own apiCfg/PosterGen/Matcher so the factory is internally consistent with
 	// snap.APIConfig(). Not cached, and does NOT call SetReconstructionDeps —
 	// see the doc comment above.
-	batchCfg := s.apiCfg.BatchConfig()
 	posterGen := s.PosterGen()
 	if posterGen == nil {
 		logging.Error("snapshot.BatchJobFactory: workflow factory PosterGen is nil — cannot construct batch job factory without it")
 		return nil
 	}
 	matcherIface := s.Matcher()
-	workerBatchCfg := worker.BatchJobConfig{MaxWorkers: batchCfg.MaxWorkers, WorkerTimeout: batchCfg.WorkerTimeout, RequestTimeout: batchCfg.RequestTimeout, ScraperPriority: batchCfg.ScraperPriority, NFOEnabled: batchCfg.NFOEnabled, PosterDisabled: !batchCfg.DownloadPoster}
+	workerBatchCfg := workerBatchConfigFromAPIConfig(s.apiCfg)
 	return worker.NewBatchJobFactory(
 		r.deps.JobStore,
 		nil, // WF is per-job (BatchWorkflow), not shared across all jobs
@@ -432,40 +446,6 @@ func (s *RuntimeSnapshot) BatchJobFactory() worker.BatchJobFactoryInterface {
 		workerBatchCfg,
 		r.deps.EventEmitter,
 	)
-}
-
-// PosterManager returns a PosterManager built from the snapshot's config (for
-// tempDir) so it is consistent with snap.APIConfig(). Returns nil if the snapshot
-// has no config (e.g. a test-only snapshot from NewSnapshotForTesting).
-//
-// Only routes through the shared RuntimeState cache when the snapshot's
-// generation is current; a stale snapshot otherwise builds an uncached manager
-// from snap.cfg so it can neither read nor repopulate the global cache with a
-// mismatched TempDir from a different epoch.
-func (s *RuntimeSnapshot) PosterManager() poster.PosterManagerInterface {
-	if s.cfg == nil {
-		return nil
-	}
-	r := s.rt
-	buildFromSnap := func() poster.PosterManagerInterface {
-		httpClient := ssrf.NewSSRFSafeClient(0)
-		idleTimeout := time.Duration(s.cfg.Output.Download.DownloadTimeout) * time.Second
-		setPosterHeaderTimeout(httpClient, idleTimeout)
-		return poster.NewPosterManager(r.deps.GetFs(), s.cfg.System.TempDir, httpClient, idleTimeout)
-	}
-	rs := r.GetRuntime()
-	if rs == nil {
-		return buildFromSnap()
-	}
-	// Stale snapshot: don't touch the shared cache — build an uncached manager
-	// from this snapshot's captured config.
-	r.reloadMu.RLock()
-	if r.reloadGen != s.gen {
-		r.reloadMu.RUnlock()
-		return buildFromSnap()
-	}
-	defer r.reloadMu.RUnlock()
-	return rs.GetPosterManager(buildFromSnap)
 }
 
 // NewSnapshotForTesting builds a RuntimeSnapshot without requiring a configured
@@ -536,8 +516,6 @@ func (r *APIRuntime) GetWorkflow() workflow.WorkflowInterface {
 // Per W-3: retrieves the PosterGenerator from the cached WorkflowFactory instead of
 // constructing a new ScrapePosterGenerator, collapsing the construction site.
 func (r *APIRuntime) buildBatchJobFactoryLocked() any {
-	batchCfg := r.apiCfg.BatchConfig()
-
 	// Per W-3: the factory must always be available when the API layer runs
 	// (API server starts after bootstrapping). If PosterGen is nil, return nil
 	// to signal failure rather than constructing a new one outside the factory.
@@ -551,7 +529,7 @@ func (r *APIRuntime) buildBatchJobFactoryLocked() any {
 	}
 
 	matcher := newMatcherFromAPIConfig(r.apiCfg)
-	workerBatchCfg := worker.BatchJobConfig{MaxWorkers: batchCfg.MaxWorkers, WorkerTimeout: batchCfg.WorkerTimeout, RequestTimeout: batchCfg.RequestTimeout, ScraperPriority: batchCfg.ScraperPriority, NFOEnabled: batchCfg.NFOEnabled, PosterDisabled: !batchCfg.DownloadPoster}
+	workerBatchCfg := workerBatchConfigFromAPIConfig(r.apiCfg)
 
 	// Re-hydrate reconstructed jobs with infrastructure deps (matcher, posterGen,
 	// batchCfg) that were not available at JobStore construction time. This
@@ -640,18 +618,11 @@ func (r *APIRuntime) GetPosterManager() poster.PosterManagerInterface {
 	cfg := r.deps.CoreDeps.GetConfig()
 
 	if rs == nil {
-		// Fallback: create a fresh instance if runtime state is not yet initialized.
-		httpClient := ssrf.NewSSRFSafeClient(0)
-		idleTimeout := time.Duration(cfg.Output.Download.DownloadTimeout) * time.Second
-		setPosterHeaderTimeout(httpClient, idleTimeout)
-		return poster.NewPosterManager(r.deps.GetFs(), cfg.System.TempDir, httpClient, idleTimeout)
+		return newPosterManagerFromConfig(r.deps.GetFs(), cfg)
 	}
 
 	return rs.GetPosterManager(func() poster.PosterManagerInterface {
-		httpClient := ssrf.NewSSRFSafeClient(0)
-		idleTimeout := time.Duration(cfg.Output.Download.DownloadTimeout) * time.Second
-		setPosterHeaderTimeout(httpClient, idleTimeout)
-		return poster.NewPosterManager(r.deps.GetFs(), cfg.System.TempDir, httpClient, idleTimeout)
+		return newPosterManagerFromConfig(r.deps.GetFs(), cfg)
 	})
 }
 
