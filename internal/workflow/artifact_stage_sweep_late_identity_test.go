@@ -69,6 +69,9 @@ func TestCleanupRemovesStageWithoutRenamingIt(t *testing.T) {
 	base := afero.NewMemMapFs()
 	root := seedStagingRoot(t, base, "/library", nil)
 	fs := &quarantineRootRenameFailureFS{Fs: base, root: root}
+	// A sidecar already beside the stage goes with it.
+	markArtifactStageCompleted(base, root)
+	writeArtifactStageProof(base, root)
 	(&artifactStage{fs: fs, root: root}).cleanup()
 	assert.Zero(t, fs.attempts)
 	entries, err := afero.ReadDir(base, "/library")

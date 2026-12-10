@@ -419,7 +419,9 @@ func (s *artifactStage) cleanup() {
 		markArtifactStageCompleted(s.fs, s.root, stagedIdentity)
 		writeArtifactStageProof(s.fs, s.root)
 		logging.Warnf("artifact staging cleanup retained %s: %v", s.root, err)
+		return
 	}
+	removeArtifactStageProofAfterTree(s.fs, artifactStageProofPath(s.root))
 }
 
 func (s *artifactStage) finalPath(path string) (string, error) {
