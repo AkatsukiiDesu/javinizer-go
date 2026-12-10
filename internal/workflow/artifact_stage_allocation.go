@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -114,13 +116,31 @@ func allocateArtifactStage(fs afero.Fs, finalRoot string) (string, error) {
 	return allocateArtifactStageAt(fs, parent, fallback)
 }
 
+// createArtifactStageDir is afero.TempDir with a mode other users can read:
+// media servers walk the library, and TempDir hardcodes 0700. The umask can
+// only narrow 0755, so a stage is never group- or world-writable.
+func createArtifactStageDir(fs afero.Fs, parent string) (string, error) {
+	var path string
+	var err error
+	for range 100 {
+		path = filepath.Join(parent, artifactStageDirPrefix+strconv.FormatUint(uint64(rand.Uint32()), 10)) //nolint:gosec // collision avoidance, not secrecy
+		if err = fs.Mkdir(path, 0o755); !errors.Is(err, os.ErrExist) {
+			break
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
 func allocateArtifactStageAt(fs afero.Fs, parent, fallback string) (string, error) {
 	sweepArtifactStaging(fs, parent)
 	var root string
 	var err error
 	if err = fs.MkdirAll(parent, config.DirPerm); err != nil {
 		err = fmt.Errorf("create artifact staging parent: %w", err)
-	} else if root, err = afero.TempDir(fs, parent, artifactStageDirPrefix); err != nil {
+	} else if root, err = createArtifactStageDir(fs, parent); err != nil {
 		err = fmt.Errorf("create artifact staging area: %w", err)
 	}
 	if err == nil {
@@ -133,7 +153,7 @@ func allocateArtifactStageAt(fs afero.Fs, parent, fallback string) (string, erro
 		return "", errors.Join(err, fmt.Errorf("create artifact staging fallback parent: %w", mkdirErr))
 	}
 	sweepArtifactStaging(fs, fallback)
-	root, fallbackErr := afero.TempDir(fs, fallback, artifactStageDirPrefix)
+	root, fallbackErr := createArtifactStageDir(fs, fallback)
 	if fallbackErr != nil {
 		return "", errors.Join(err, fmt.Errorf("create artifact staging area within fallback parent: %w", fallbackErr))
 	}

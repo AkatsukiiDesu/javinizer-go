@@ -63,23 +63,17 @@ func (f *quarantineRootRenameFailureFS) Rename(old, next string) error {
 	return f.Fs.Rename(old, next)
 }
 
-func TestCleanupRetainsRootWhenQuarantineRenameDenied(t *testing.T) {
+// Cleanup must not depend on renaming: on path-derived filesystems the rename
+// changes the inode and stranded one tree per apply.
+func TestCleanupRemovesStageWithoutRenamingIt(t *testing.T) {
 	base := afero.NewMemMapFs()
 	root := seedStagingRoot(t, base, "/library", nil)
-	setSweepSeams(t, fsutil.ProcessDead, nil)
 	fs := &quarantineRootRenameFailureFS{Fs: base, root: root}
-	stage := &artifactStage{fs: fs, root: root}
-	stage.cleanup()
-	assert.Equal(t, 1, fs.attempts)
-	assert.Equal(t, root, stage.root)
-	body, err := afero.ReadFile(base, filepath.Join(root, ".source", "MIRD-281.mp4"))
+	(&artifactStage{fs: fs, root: root}).cleanup()
+	assert.Zero(t, fs.attempts)
+	entries, err := afero.ReadDir(base, "/library")
 	require.NoError(t, err)
-	assert.Equal(t, "payload", string(body))
-	assert.True(t, readArtifactStageProof(base, root))
-	sweepArtifactStaging(base, "/library")
-	exists, err := afero.DirExists(base, root)
-	require.NoError(t, err)
-	assert.False(t, exists)
+	assert.Empty(t, entries, "neither tree nor sidecar remains")
 }
 
 func TestSweepRetainsNativeRootWhenFinalIdentityLookupFails(t *testing.T) {

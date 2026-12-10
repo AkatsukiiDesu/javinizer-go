@@ -213,32 +213,32 @@ func TestArtifactCleanup_RetriesTransientFailure(t *testing.T) {
 	stage := &artifactStage{fs: fsy, root: "/stage"}
 	stage.cleanup()
 
-	assert.Equal(t, 3, fsy.attempts, "two transient failures then success")
+	assert.Equal(t, 4, fsy.attempts, "two transient failures, then the payload and the manifest")
 	exists, _ := afero.DirExists(base, "/stage")
 	assert.False(t, exists)
 }
 
+// A persistent failure keeps the tree under its own name with the manifest
+// intact and stamped complete, so a later sweep reclaims it even while this
+// process is still alive.
 func TestArtifactCleanup_RetainsOnPersistentFailure(t *testing.T) {
 	base := afero.NewMemMapFs()
-	require.NoError(t, base.MkdirAll("/stage", 0o755))
+	setSweepSeams(t, fsutil.ProcessAlive, nil)
+	root := seedStagingRoot(t, base, "/lib", nil)
 	fsy := &failRemoveAllFS{Fs: base, failures: 100}
-	setSweepSeams(t, fsutil.ProcessDead, nil)
-	writeArtifactStageManifest(base, "/stage")
 
-	stage := &artifactStage{fs: fsy, root: "/stage"}
-	stage.cleanup()
+	(&artifactStage{fs: fsy, root: root}).cleanup()
 
 	assert.Equal(t, artifactRemoveAttempts, fsy.attempts, "bounded retries only")
-	exists, _ := afero.DirExists(base, "/stage")
-	assert.False(t, exists, "the root was claimed by the quarantine rename")
-	entries, _ := afero.ReadDir(base, "/")
-	quarantined := 0
-	for _, e := range entries {
-		if e.IsDir() && strings.Contains(e.Name(), artifactStageQuarantineMark) {
-			quarantined++
-		}
-	}
-	assert.Equal(t, 1, quarantined, "quarantine-named residue retained for the next sweep")
+	held, _ := afero.Exists(base, filepath.Join(root, artifactStageManifestName))
+	assert.True(t, held, "the manifest outlives a failed payload removal")
+	assert.True(t, readArtifactStageProof(base, root))
+
+	sweepArtifactStaging(base, "/lib")
+
+	entries, err := afero.ReadDir(base, "/lib")
+	require.NoError(t, err)
+	assert.Empty(t, entries, "tree and sidecar reclaimed")
 }
 
 func TestArtifactStageManifestToken(t *testing.T) {
@@ -547,15 +547,6 @@ func artifactMarkerDestinationForTest(name string) string {
 	return strings.SplitN(name, ".jv-stage.", 2)[0]
 }
 
-type proofCarryDenyFS struct{ afero.Fs }
-
-func (f *proofCarryDenyFS) Rename(oldname, newname string) error {
-	if strings.HasSuffix(oldname, artifactStageProofSuffix) {
-		return errors.New("proof carry denied")
-	}
-	return f.Fs.Rename(oldname, newname)
-}
-
 // quarantineProofWriteDenyFS refuses writes of the sidecar under its
 // quarantined name only, so the pre-quarantine mirror still lands and the
 // restate leg is the one that fails.
@@ -564,17 +555,6 @@ type quarantineProofWriteDenyFS struct{ afero.Fs }
 func (f *quarantineProofWriteDenyFS) OpenFile(name string, flag int, perm os.FileMode) (afero.File, error) {
 	if strings.HasSuffix(artifactMarkerDestinationForTest(name), artifactStageProofSuffix) && strings.Contains(filepath.Base(name), artifactStageQuarantineMark) {
 		return nil, errors.New("quarantine proof write denied")
-	}
-	return f.Fs.OpenFile(name, flag, perm)
-}
-
-// originalProofWriteDenyFS refuses writes of the sidecar under the original
-// (pre-quarantine) name, so cleanup reaches the carry leg with no proof at all.
-type originalProofWriteDenyFS struct{ afero.Fs }
-
-func (f *originalProofWriteDenyFS) OpenFile(name string, flag int, perm os.FileMode) (afero.File, error) {
-	if strings.HasSuffix(artifactMarkerDestinationForTest(name), artifactStageProofSuffix) && !strings.Contains(filepath.Base(name), artifactStageQuarantineMark) {
-		return nil, errors.New("original proof write denied")
 	}
 	return f.Fs.OpenFile(name, flag, perm)
 }
@@ -616,71 +596,6 @@ func quarantineResidue(t *testing.T, fs afero.Fs, parent string) string {
 	return residue
 }
 
-// Carry denied, restate succeeds: the delete must proceed with the recreated
-// sidecar beside the quarantined name, and no proof residue may outlive it.
-func TestArtifactCleanup_ProofCarryDeniedRestatesSidecar(t *testing.T) {
-	base := afero.NewMemMapFs()
-	setSweepSeams(t, fsutil.ProcessDead, nil)
-	root := seedStagingRoot(t, base, "/lib", nil)
-	witness := &proofWitnessRemoveAllFS{Fs: base}
-	stage := &artifactStage{fs: &proofCarryDenyFS{Fs: witness}, root: root}
-
-	stage.cleanup()
-
-	assert.Equal(t, 1, witness.attempts, "restated sidecar lets the delete proceed")
-	assert.Empty(t, witness.missingProof, "removal opened only with the sidecar beside the quarantined name")
-	exists, _ := afero.DirExists(base, root)
-	assert.False(t, exists, "original root consumed by the quarantine rename")
-	stranded, _ := afero.Exists(base, artifactStageProofPath(root))
-	assert.False(t, stranded, "stranded original-name sidecar removed after the successful delete")
-	entries, err := afero.ReadDir(base, "/lib")
-	require.NoError(t, err)
-	for _, e := range entries {
-		assert.NotContains(t, e.Name(), artifactStageDirPrefix, "neither tree nor sidecar residue remains")
-	}
-}
-
-// Carry denied AND restate denied: no destructive removal at all. The
-// quarantined tree keeps its manifest, the stranded original-name sidecar is
-// retained untouched as evidence, and the residue stays sweep-reclaimable.
-func TestArtifactCleanup_RetainedWhenProofCannotFollowQuarantine(t *testing.T) {
-	base := afero.NewMemMapFs()
-	setSweepSeams(t, fsutil.ProcessDead, nil)
-	root := seedStagingRoot(t, base, "/lib", nil)
-	witness := &proofWitnessRemoveAllFS{Fs: base}
-	deny := &quarantineProofWriteDenyFS{Fs: witness}
-	stage := &artifactStage{fs: &proofCarryDenyFS{Fs: deny}, root: root}
-
-	stage.cleanup()
-
-	assert.Zero(t, witness.attempts, "no destructive removal without a proof beside the quarantined name")
-	stranded, _ := afero.Exists(base, artifactStageProofPath(root))
-	assert.True(t, stranded, "stranded original-name sidecar retained as evidence")
-	residue := quarantineResidue(t, base, "/lib")
-	require.NotEmpty(t, residue, "quarantined tree retained")
-	manifestHeld, _ := afero.Exists(base, filepath.Join(residue, artifactStageManifestName))
-	assert.True(t, manifestHeld, "in-tree manifest unconsumed")
-	assert.True(t, artifactStageReclaimable(base, residue), "retained residue stays reclaimable through its completed manifest")
-}
-
-// Mirror-image leg: the sidecar never existed at carry time (its initial write
-// was denied). Cleanup restates it from the manifest before removing anything.
-func TestArtifactCleanup_MissingSidecarRestatedBeforeRemoval(t *testing.T) {
-	base := afero.NewMemMapFs()
-	setSweepSeams(t, fsutil.ProcessDead, nil)
-	root := seedStagingRoot(t, base, "/lib", nil)
-	witness := &proofWitnessRemoveAllFS{Fs: base}
-	stage := &artifactStage{fs: &originalProofWriteDenyFS{Fs: witness}, root: root}
-
-	stage.cleanup()
-
-	assert.Equal(t, 1, witness.attempts, "removal proceeded after restating the absent sidecar")
-	assert.Empty(t, witness.missingProof, "restated sidecar sat beside the quarantined name for the delete")
-	entries, err := afero.ReadDir(base, "/lib")
-	require.NoError(t, err)
-	assert.Empty(t, entries, "tree and sidecar fully removed")
-}
-
 // unstampableStagingFS refuses to persist either ownership marker, so a root
 // stays unprovable: no in-tree manifest, hence no restatable sidecar.
 type unstampableStagingFS struct{ afero.Fs }
@@ -710,35 +625,6 @@ func TestArtifactCleanup_UnprovableRootRetained(t *testing.T) {
 	assert.True(t, exists, "unproven roots are retained at their original name")
 	residue := quarantineResidue(t, base, "/")
 	assert.Empty(t, residue, "ownership is proven before any quarantine rename")
-}
-
-// End-to-end codex scenario: the carry rename fails after a successful
-// quarantine, the restated sidecar rides out a partial RemoveAll that consumes
-// the in-tree manifest, and the next sweep still associates the residue with
-// this owner through the recreated proof and reclaims it.
-func TestArtifactCleanup_RestatedSidecarPreservesSweepAssociation(t *testing.T) {
-	base := afero.NewMemMapFs()
-	setSweepSeams(t, fsutil.ProcessDead, nil)
-	root := seedStagingRoot(t, base, "/lib", nil)
-	witness := &proofWitnessRemoveAllFS{Fs: base, manifestThenRefuse: true}
-	stage := &artifactStage{fs: &proofCarryDenyFS{Fs: witness}, root: root}
-
-	stage.cleanup()
-
-	assert.Equal(t, artifactRemoveAttempts, witness.attempts, "removal retried to exhaustion")
-	assert.Empty(t, witness.missingProof, "every refusal still saw the restated sidecar")
-	residue := quarantineResidue(t, base, "/lib")
-	require.NotEmpty(t, residue, "partially-removed tree retained under its quarantined name")
-	manifestHeld, _ := afero.Exists(base, filepath.Join(residue, artifactStageManifestName))
-	assert.False(t, manifestHeld, "the partial delete consumed the in-tree manifest")
-	require.True(t, readArtifactStageProof(base, residue), "restated sidecar still binds the residue to this owner")
-
-	sweepArtifactStaging(base, "/lib")
-
-	exists, _ := afero.DirExists(base, residue)
-	assert.False(t, exists, "the sweep reclaimed the residue through the restated proof")
-	proofGone, _ := afero.Exists(base, artifactStageProofPath(residue))
-	assert.False(t, proofGone, "sidecar removed with the residue")
 }
 
 // manifestWriteDenyFS refuses only WRITES of the in-tree ownership manifest:

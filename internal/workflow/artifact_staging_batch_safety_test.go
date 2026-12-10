@@ -83,17 +83,59 @@ func (f *cleanupRevalidationFS) plant(path string) error {
 	return f.Fs.Chtimes(path, stamp, stamp)
 }
 
-func (f *cleanupRevalidationFS) Open(path string) (afero.File, error) {
-	file, err := f.Fs.Open(path)
-	if err == nil && (!f.fired || f.swapErr != nil) && f.swapAt == "retry" && strings.Contains(path, artifactStageQuarantineMark) {
-		if info, statErr := file.Stat(); statErr == nil && info.IsDir() {
-			if err := f.plant(path); err != nil {
-				_ = file.Close()
-				return nil, err
+var cleanupSwapSeams = []string{"contents listing", "payload removal", "name removal", "retry", "completion stamp", "proof write", "proof publication"}
+
+// failPayloadRemoval makes handle-bound deletion take the same seams as a
+// wrapped filesystem. The proof seams are only reached once removal has failed.
+func (f *cleanupRevalidationFS) failPayloadRemoval(t *testing.T) {
+	t.Helper()
+	original, sleep := removeArtifactStagePinned, artifactSweepSleep
+	t.Cleanup(func() { removeArtifactStagePinned, artifactSweepSleep = original, sleep })
+	artifactSweepSleep = func(time.Duration) {}
+	removeArtifactStagePinned = func(pin *os.Root, name string) error {
+		if err := f.removing(); err != nil {
+			return err
+		}
+		return original(pin, name)
+	}
+}
+
+func (f *cleanupRevalidationFS) removing() error {
+	if f.swapErr != nil {
+		return f.swapErr
+	}
+	switch f.swapAt {
+	case "completion stamp", "proof write", "proof publication":
+		return errors.New("locked payload")
+	case "payload removal", "retry":
+		if !f.fired {
+			if err := f.plant(f.root); err != nil {
+				return err
+			}
+			if f.swapAt == "retry" {
+				return errors.New("sharing violation after root replacement")
 			}
 		}
 	}
-	return file, err
+	return nil
+}
+
+func (f *cleanupRevalidationFS) Open(path string) (afero.File, error) {
+	if !f.fired && f.swapAt == "contents listing" && path == f.root {
+		if err := f.plant(f.root); err != nil {
+			return nil, err
+		}
+	}
+	return f.Fs.Open(path)
+}
+
+func (f *cleanupRevalidationFS) Remove(path string) error {
+	if !f.fired && f.swapAt == "name removal" && path == f.root {
+		if err := f.plant(f.root); err != nil {
+			return err
+		}
+	}
+	return f.Fs.Remove(path)
 }
 
 func (f *cleanupRevalidationFS) OpenFile(path string, flag int, mode os.FileMode) (afero.File, error) {
@@ -111,16 +153,6 @@ func (f *cleanupRevalidationFS) OpenFile(path string, flag int, mode os.FileMode
 }
 
 func (f *cleanupRevalidationFS) Rename(old, next string) error {
-	if !f.fired && f.swapAt == "quarantine rename" && old == f.root {
-		if err := f.plant(f.root); err != nil {
-			return err
-		}
-	}
-	if !f.fired && f.swapAt == "proof carry" && old == artifactStageProofPath(f.root) {
-		if err := f.plant(strings.TrimSuffix(next, artifactStageProofSuffix)); err != nil {
-			return err
-		}
-	}
 	err := f.Fs.Rename(old, next)
 	if err == nil && !f.fired && f.swapAt == "proof publication" && next == artifactStageProofPath(f.root) {
 		return f.plant(f.root)
@@ -129,11 +161,8 @@ func (f *cleanupRevalidationFS) Rename(old, next string) error {
 }
 
 func (f *cleanupRevalidationFS) RemoveAll(path string) error {
-	if !f.fired && f.swapAt == "retry" {
-		if err := f.plant(path); err != nil {
-			return err
-		}
-		return errors.New("sharing violation after root replacement")
+	if err := f.removing(); err != nil {
+		return err
 	}
 	return f.Fs.RemoveAll(path)
 }
@@ -161,7 +190,7 @@ func TestCleanupRetainsRootWhenIdentityIsUnavailable(t *testing.T) {
 }
 
 func TestCleanupRetainsForeignRootAcrossEveryProofBoundary(t *testing.T) {
-	for _, seam := range []string{"completion stamp", "proof write", "proof publication", "quarantine rename", "proof carry", "retry"} {
+	for _, seam := range cleanupSwapSeams {
 		t.Run(seam, func(t *testing.T) {
 			base := afero.NewMemMapFs()
 			require.NoError(t, base.MkdirAll("/library", 0o755))
@@ -173,9 +202,11 @@ func TestCleanupRetainsForeignRootAcrossEveryProofBoundary(t *testing.T) {
 			foreign, err := afero.ReadFile(base, filepath.Join(stage.root, "foreign.bin"))
 			require.NoError(t, err)
 			assert.Equal(t, "foreign", string(foreign))
-			original, err := afero.ReadFile(base, filepath.Join(fs.aside, ".source", "MIRD-281.mp4"))
-			require.NoError(t, err)
-			assert.Equal(t, "payload", string(original))
+			if seam != "name removal" { // payload is already gone by then
+				original, err := afero.ReadFile(base, filepath.Join(fs.aside, ".source", "MIRD-281.mp4"))
+				require.NoError(t, err)
+				assert.Equal(t, "payload", string(original))
+			}
 			sweepArtifactStaging(base, "/library")
 			foreign, err = afero.ReadFile(base, filepath.Join(stage.root, "foreign.bin"))
 			require.NoError(t, err, "a later sweep must not reuse the refused root's ownership proof")
@@ -185,7 +216,10 @@ func TestCleanupRetainsForeignRootAcrossEveryProofBoundary(t *testing.T) {
 }
 
 func TestCleanupRetainsNativeForeignRootWithMatchingTimestamp(t *testing.T) {
-	for _, seam := range []string{"completion stamp", "proof write", "proof publication", "quarantine rename", "proof carry", "retry"} {
+	for _, seam := range cleanupSwapSeams {
+		if seam == "contents listing" {
+			continue // native listings are read from the held handle, not by name
+		}
 		t.Run(seam, func(t *testing.T) {
 			base := afero.NewOsFs()
 			parent := t.TempDir()
@@ -195,9 +229,10 @@ func TestCleanupRetainsNativeForeignRootWithMatchingTimestamp(t *testing.T) {
 			require.True(t, captureArtifactStageDirIdentity(base, root, info).hasDevIno)
 			fs := &cleanupRevalidationFS{Fs: base, root: root, swapAt: seam, matchMetadata: true}
 			stage := &artifactStage{fs: fs, root: root}
+			fs.failPayloadRemoval(t)
 			stage.cleanup()
 			require.True(t, fs.fired)
-			if runtime.GOOS == "windows" && seam == "retry" && fs.swapErr != nil {
+			if runtime.GOOS == "windows" && fs.swapErr != nil {
 				require.ErrorIs(t, fs.swapErr, syscall.Errno(32))
 				owned, readErr := afero.ReadFile(base, filepath.Join(stage.root, ".source", "MIRD-281.mp4"))
 				require.NoError(t, readErr)
@@ -207,6 +242,13 @@ func TestCleanupRetainsNativeForeignRootWithMatchingTimestamp(t *testing.T) {
 			foreign, err := afero.ReadFile(base, filepath.Join(stage.root, "foreign.bin"))
 			require.NoError(t, err)
 			assert.Equal(t, "foreign", string(foreign))
+			if seam == "name removal" || seam == "payload removal" {
+				// Our own payload goes through the held handle; only the
+				// swapped-in tree has to survive.
+				sweepArtifactStaging(base, parent)
+				assert.FileExists(t, filepath.Join(stage.root, "foreign.bin"))
+				return
+			}
 			original, err := afero.ReadFile(base, filepath.Join(fs.aside, ".source", "MIRD-281.mp4"))
 			require.NoError(t, err)
 			assert.Equal(t, "payload", string(original))

@@ -97,7 +97,7 @@ func testArtifactDirectoryUmask(t *testing.T, want os.FileMode) {
 					}
 					if info.IsDir() && strings.HasPrefix(info.Name(), artifactStageDirPrefix) {
 						stageSeen = true
-						requireDirectoryMode(t, p, 0700)
+						requireDirectoryMode(t, p, want&0755)
 					}
 					return nil
 				}))
@@ -194,7 +194,7 @@ func testArtifactDirectoryUmask(t *testing.T, want os.FileMode) {
 				require.NoError(t, err)
 				require.Equal(t, created, filepath.Dir(stage))
 				requireDirectoryMode(t, created, expected)
-				requireDirectoryMode(t, stage, 0700)
+				requireDirectoryMode(t, stage, want&0755)
 			})
 		}
 	}

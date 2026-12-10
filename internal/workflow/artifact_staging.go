@@ -67,6 +67,7 @@ type artifactStage struct {
 	fs                 afero.Fs
 	fencer             database.ApplyArtifactPublicationFencer
 	root               string
+	pin                *os.Root // the stage directory, held open from allocation
 	finalRoot          string
 	sourcePath         string
 	sourceIdentity     artifactSourceIdentity
@@ -196,6 +197,11 @@ func (o *applyOrchImpl) prepareArtifact(ctx context.Context, cmd ApplyCmd) (*art
 	}
 	writeArtifactStageManifest(o.fs, root)
 	stage := &artifactStage{fs: o.fs, fencer: artifactFencer(cmd), root: root, finalRoot: finalRoot, sourcePath: cmd.Match.Path, inPlace: inPlace, original: cmd, duplicatePlan: duplicatePlan}
+	// In-place publication can rename an ancestor of the stage, which some
+	// network filesystems refuse while a descendant is open.
+	if !inPlace {
+		stage.pin = pinArtifactStage(o.fs, root)
+	}
 	stagedCmd := cmd
 	if duplicatePlan != nil {
 		stagedCmd.Organize.DuplicateTracker = nil
@@ -384,6 +390,7 @@ func (s *artifactStage) cleanup() {
 	if s == nil || s.fs == nil || s.root == "" {
 		return
 	}
+	defer s.releasePin()
 	stagedInfo, stagedInfoErr := lstatArtifactStageDir(s.fs, s.root)
 	if os.IsNotExist(stagedInfoErr) {
 		return
@@ -402,53 +409,17 @@ func (s *artifactStage) cleanup() {
 		logging.Warnf("artifact staging cleanup retained %s: authenticated directory ownership unavailable", s.root)
 		return
 	}
-	markArtifactStageCompleted(s.fs, s.root, manifest.Directory.identity())
-	writeArtifactStageProof(s.fs, s.root)
-	proofSrc := artifactStageProofPath(s.root)
-	if !artifactStageDirMatches(s.fs, s.root, stagedIdentity) {
-		_ = s.fs.Remove(proofSrc)
-		logging.Warnf("artifact staging cleanup retained %s: directory identity changed while writing ownership proof", s.root)
-		return
-	}
-	originalRoot := s.root
-	quarantine := artifactStageQuarantineName(s.root)
-	proofDst := artifactStageProofPath(quarantine)
-	if err := s.fs.Rename(s.root, quarantine); err != nil {
-		logging.Warnf("artifact staging cleanup retention %s: quarantine rename failed, retained for the next organize sweep: %v", s.root, err)
-		return
-	}
-	s.root = quarantine
-	if !artifactStageDirMatches(s.fs, s.root, stagedIdentity) || artifactStageDirStillNamed(s.fs, originalRoot) {
-		// A filesystem can derive the inode from the path: mergerfs does with
-		// inodecalc=hybrid-hash, its default, whenever the tree is reached
-		// through a container bind mount, and renaming mints a new identity for
-		// the same object. Metadata cannot tell that apart from a replant (the
-		// handle reports the same derived inode), and the sealed manifest is
-		// copyable, so nothing here may authorize deletion. Retain the tree with
-		// its completed proof and name the remedy instead of destroying the only
-		// evidence a later cleanup could use. Carry the completed proof beside
-		// the quarantined name so the retained tree keeps its ownership evidence.
-		logging.Warnf("artifact staging cleanup retained %s: directory identity changed during the rename (path-derived inode; remount the filesystem with inodecalc=devino-hash to allow cleanup)", s.root)
-		return
-	}
-	if _, statErr := s.fs.Stat(proofSrc); statErr == nil {
-		if err := s.fs.Rename(proofSrc, proofDst); err != nil {
-			logging.Warnf("artifact staging cleanup proof carry %s denied; restating beside the quarantined root: %v", proofSrc, err)
-			writeArtifactStageProof(s.fs, s.root)
-		}
-	} else {
+	// Remove under the original name. A quarantine rename mints a new inode on
+	// path-derived filesystems (mergerfs inodecalc=hybrid-hash, its default),
+	// which would fail the identity gate and strand one tree per apply. The
+	// manifest stays unstamped meanwhile, so concurrent sweeps see a live owner.
+	if err := removeOwnedArtifactStage(s.fs, s.root, s.pin, stagedIdentity); err != nil {
+		// Hand the residue to a later sweep. Both writes refuse unless the
+		// authenticated manifest still sits in this directory.
+		markArtifactStageCompleted(s.fs, s.root, stagedIdentity)
 		writeArtifactStageProof(s.fs, s.root)
-	}
-	if !readArtifactStageProof(s.fs, s.root) {
-		logging.Warnf("artifact staging cleanup retention %s: ownership proof unavailable beside the quarantined root, retained for the next organize sweep", s.root)
-		return
-	}
-	if err := removeArtifactTreeWithRetry(s.fs, s.root, stagedIdentity); err != nil {
 		logging.Warnf("artifact staging cleanup retained %s: %v", s.root, err)
-		return
 	}
-	removeArtifactStageProofAfterTree(s.fs, proofSrc)
-	removeArtifactStageProofAfterTree(s.fs, proofDst)
 }
 
 func (s *artifactStage) finalPath(path string) (string, error) {
