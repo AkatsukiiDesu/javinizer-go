@@ -13,13 +13,16 @@ import (
 	"github.com/javinizer/javinizer-go/internal/operationmode"
 )
 
+// autoValue is the "auto" setting shared by ui.language and output.link_mode.
+const autoValue = "auto"
+
 // validateUILanguage checks that lang is "auto" or a syntactically valid BCP 47
 // tag. It does NOT reject unsupported-but-valid tags: runtimes resolve an exact
 // supported tag, then a supported base language, then English. Empty is treated
 // as "auto" for backward compatibility with old configs lacking the field.
 func validateUILanguage(lang string) error {
 	lang = strings.TrimSpace(lang)
-	if lang == "" || strings.EqualFold(lang, "auto") {
+	if lang == "" || strings.EqualFold(lang, autoValue) {
 		return nil
 	}
 	if _, err := language.Parse(lang); err != nil {
@@ -515,7 +518,7 @@ func validateConfigStructure(cfg *Config) error {
 	}
 
 	switch strings.ToLower(strings.TrimSpace(cfg.Output.Operation.LinkMode)) {
-	case "", "auto", "hard", "soft", "none", "copy":
+	case "", autoValue, "hard", "soft", "none", "copy":
 	default:
 		return fmt.Errorf("output.link_mode must be one of: auto, hard, soft, none, copy (got %q)", cfg.Output.Operation.LinkMode)
 	}

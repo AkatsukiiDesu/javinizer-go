@@ -7981,6 +7981,13 @@ const docTemplate = `{
                         "type": "string"
                     }
                 },
+                "filename_tags": {
+                    "description": "Tags added to a movie's NFO when its source filename carries them",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "tag": {
                     "type": "array",
                     "items": {
@@ -8041,12 +8048,6 @@ const docTemplate = `{
                 },
                 "display_title": {
                     "type": "string"
-                },
-                "filename_tags": {
-                    "type": "array",
-                    "items": {
-                        "type": "string"
-                    }
                 },
                 "filename_template": {
                     "type": "string"

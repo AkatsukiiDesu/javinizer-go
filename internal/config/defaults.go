@@ -257,7 +257,7 @@ func defaultOutputConfig() OutputConfig {
 			GroupUnknownActressName: "@Unknown", // Default unknown-actress name when group_actress is enabled and the actress list is empty or unknown
 			MoveSubtitles:           false,
 			MoveFiles:               false,
-			LinkMode:                "auto", // Hard link when possible (no data copied), fall back to copy
+			LinkMode:                autoValue, // Hard link when possible (no data copied), fall back to copy
 			SubtitleExtensions:      []string{".srt", ".ass", ".ssa", ".smi", ".vtt"},
 			ReplaceExistingTags:     []string{}, // Opt-in: e.g. ["LTX"] lets tagged releases replace an existing file
 		},
@@ -321,7 +321,7 @@ func DefaultConfig(priorities []string, defaults map[string]*models.ScraperSetti
 	return &Config{
 		ConfigVersion: CurrentConfigVersion,
 		UI: UIConfig{
-			Language: "auto",
+			Language: autoValue,
 		},
 		Server:   defaultServerConfig(),
 		API:      defaultAPIConfig(),

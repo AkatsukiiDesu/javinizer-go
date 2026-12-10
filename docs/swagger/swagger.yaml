@@ -2139,6 +2139,12 @@ definitions:
         items:
           type: string
         type: array
+      filename_tags:
+        description: Tags added to a movie's NFO when its source filename carries
+          them
+        items:
+          type: string
+        type: array
       tag:
         items:
           type: string
@@ -2181,10 +2187,6 @@ definitions:
         type: boolean
       display_title:
         type: string
-      filename_tags:
-        items:
-          type: string
-        type: array
       filename_template:
         type: string
       first_name_order:

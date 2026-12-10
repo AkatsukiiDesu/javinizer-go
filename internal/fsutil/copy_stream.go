@@ -32,7 +32,7 @@ const kernelCopyAvailable = runtime.GOOS == "linux" || runtime.GOOS == "freebsd"
 
 // copyStream copies src into dst for the staged copy lanes: through io.Copy where
 // that keeps the in-kernel path, otherwise through a pooled 1 MiB buffer.
-func copyStream(dst io.Writer, src io.Reader) (int64, error) {
+func copyStream(dst io.Writer, src io.Reader) (int64, error) { //nolint:unparam // mirrors io.Copy; tests check the count
 	if kernelCopyAvailable {
 		return io.Copy(dst, src)
 	}
