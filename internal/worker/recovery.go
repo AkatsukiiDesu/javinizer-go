@@ -32,7 +32,7 @@ type recoveryContext struct {
 	// this recovery write-back is the ONLY panic publication, so it must
 	// fence or its revision bump flips startup arbitration to committed).
 	promoteWitnessFn func(posterID string) bool
-	updater          resultstore.ResultUpdater
+	updater          resultstore.Store
 	broadcast        func(panicErr string) // optional: send a JobEvent on panic (apply phase uses this)
 	startTime        time.Time             // optional: included in MovieResult if non-zero
 }
@@ -76,8 +76,19 @@ func publishRecoveryFailure(rc recoveryContext, msg string) {
 	// review-editable fields, while phase-side state stays intact.
 	// Falls back to whole-struct write when no prior result exists.
 	unlock := func() {}
-	if rc.editLockFn != nil && rc.fmi.MovieID != "" {
-		unlock = rc.editLockFn(rc.fmi.MovieID)
+	if rc.editLockFn != nil {
+		lockIDs := make([]string, 0, 2)
+		if id := strings.TrimSpace(rc.fmi.MovieID); id != "" {
+			lockIDs = append(lockIDs, id)
+		}
+		if rc.movie != nil {
+			if id := strings.TrimSpace(rc.movie.ID); id != "" && (len(lockIDs) == 0 || !strings.EqualFold(lockIDs[0], id)) {
+				lockIDs = append(lockIDs, id)
+			}
+		}
+		if len(lockIDs) > 0 {
+			unlock = rc.editLockFn(lockIDs...)
+		}
 	}
 	defer unlock()
 	// audit R3: witnesses are named by the CANONICAL movie ID while the

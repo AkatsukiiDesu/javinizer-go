@@ -3,13 +3,14 @@ import {
 	applyLocale,
 	applySavedLocale,
 	bootstrapLocale,
+	clearMemoryLocaleStorage,
 	currentLocaleChoice,
 	LOCALE_CHOICE_KEY,
 	LOCALE_STORAGE_KEY,
 	reconcileWithConfig,
 	resolveLocaleTag,
 	selectLocale,
-	SUPPORTED_LOCALES
+	SUPPORTED_LOCALES,
 } from './locale';
 import type { UIConfig } from '$lib/api/types';
 
@@ -17,12 +18,22 @@ vi.mock('$app/environment', () => ({ browser: true }));
 
 const mockGetLocale = vi.fn();
 const mockSetLocale = vi.fn();
+const customStrategies = vi.hoisted(
+	() =>
+		new Map<string, { getLocale: () => string | undefined; setLocale: (locale: string) => void }>(),
+);
 
 vi.mock('$lib/paraglide/runtime', () => ({
 	baseLocale: 'en',
 	locales: ['en', 'en-XA', 'ja', 'zh-Hans', 'zh-Hant'],
 	getLocale: (...args: unknown[]) => mockGetLocale(...args),
-	setLocale: (...args: unknown[]) => mockSetLocale(...args)
+	setLocale: (...args: unknown[]) => mockSetLocale(...args),
+	defineCustomClientStrategy: (
+		name: string,
+		handler: { getLocale: () => string | undefined; setLocale: (locale: string) => void },
+	) => {
+		customStrategies.set(name, handler);
+	},
 }));
 
 describe('resolveLocaleTag', () => {
@@ -174,17 +185,19 @@ describe('reconcileWithConfig / applyLocale reload guards (#164)', () => {
 		expect(mockSetLocale).toHaveBeenCalledWith('en');
 	});
 
-	it('explicit configured locale is cached; the fresh cache makes reapply a no-op', async () => {
+	it('explicit configured locale invokes setLocale before caching and is a no-op once already rendered', async () => {
 		stubLanguages(['en-US']);
 
-		const result = await reconcileWithConfig({ language: 'zh-Hant' } as UIConfig);
+		const first = await reconcileWithConfig({ language: 'zh-Hant' } as UIConfig);
 
-		expect(result).toBe('zh-Hant');
+		expect(first).toBe('zh-Hant');
+		expect(mockSetLocale).toHaveBeenCalledTimes(1);
+		expect(mockSetLocale).toHaveBeenCalledWith('zh-Hant');
 		expect(localStorage.getItem(LOCALE_STORAGE_KEY)).toBe('zh-Hant');
-		// The cache write above already makes getLocale() resolve the tag, so
-		// applyLocale's guard skips setLocale — same as before the fix, where
-		// setLocale's own no-reload guard saw the fresh cache and did nothing.
-		expect(mockSetLocale).not.toHaveBeenCalled();
+
+		const second = await reconcileWithConfig({ language: 'zh-Hant' } as UIConfig);
+		expect(second).toBe('zh-Hant');
+		expect(mockSetLocale).toHaveBeenCalledTimes(1);
 	});
 
 	it('applyLocale skips setLocale when the locale already matches', async () => {
@@ -451,5 +464,72 @@ describe('currentLocaleChoice', () => {
 	it('falls back to auto for an invalid recorded choice', () => {
 		localStorage.setItem(LOCALE_CHOICE_KEY, 'klingon');
 		expect(currentLocaleChoice()).toBe('auto');
+	});
+});
+
+describe('custom-localStorage strategy and denied storage resilience', () => {
+	function denyLocalStorage() {
+		vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+			throw new Error('storage denied');
+		});
+		vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+			throw new Error('storage denied');
+		});
+		vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {
+			throw new Error('storage denied');
+		});
+	}
+
+	beforeEach(() => {
+		vi.restoreAllMocks();
+		localStorage.clear();
+		clearMemoryLocaleStorage();
+		mockGetLocale.mockReset();
+		mockSetLocale.mockReset();
+		mockGetLocale.mockReturnValue('en');
+		mockSetLocale.mockResolvedValue(undefined);
+		Object.defineProperty(window.navigator, 'languages', {
+			value: ['ja-JP'],
+			configurable: true,
+		});
+	});
+
+	it('registers custom-localStorage validating stored tags and tolerating denied storage', () => {
+		const strategy = customStrategies.get('custom-localStorage');
+		expect(strategy).toBeDefined();
+
+		localStorage.setItem(LOCALE_STORAGE_KEY, 'ja');
+		expect(strategy!.getLocale()).toBe('ja');
+
+		localStorage.setItem(LOCALE_STORAGE_KEY, 'fr');
+		expect(strategy!.getLocale()).toBeUndefined();
+
+		strategy!.setLocale('zh-Hans');
+		expect(localStorage.getItem(LOCALE_STORAGE_KEY)).toBe('zh-Hans');
+
+		denyLocalStorage();
+		expect(() => strategy!.getLocale()).not.toThrow();
+		expect(strategy!.getLocale()).toBeUndefined();
+		expect(() => strategy!.setLocale('ja')).not.toThrow();
+	});
+
+	it('falls back cleanly without reload loops when localStorage is denied', async () => {
+		denyLocalStorage();
+
+		expect(currentLocaleChoice()).toBe('auto');
+		await expect(bootstrapLocale()).resolves.toBe('ja');
+		expect(mockSetLocale).toHaveBeenLastCalledWith('ja', { reload: false });
+
+		mockSetLocale.mockClear();
+		await expect(reconcileWithConfig({ language: 'zh-Hans' } as UIConfig)).resolves.toBe('zh-Hans');
+		expect(mockSetLocale).toHaveBeenLastCalledWith('zh-Hans', { reload: false });
+
+		mockSetLocale.mockClear();
+		await expect(selectLocale('zh-Hant')).resolves.toBeUndefined();
+		expect(mockSetLocale).toHaveBeenLastCalledWith('zh-Hant', { reload: false });
+
+		mockSetLocale.mockClear();
+		await expect(applySavedLocale('ja')).resolves.toBeUndefined();
+		expect(mockSetLocale).toHaveBeenLastCalledWith('ja', { reload: false });
 	});
 });

@@ -19,3 +19,7 @@ func (job *BatchJob) prog() resultstore.ProgressSnapshot {
 	_, p := job.results.SnapshotForStatus()
 	return p
 }
+
+func excludeFile(job *BatchJob, filePath string) {
+	job.ExcludeFile(filePath)
+}

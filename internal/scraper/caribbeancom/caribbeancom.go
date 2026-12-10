@@ -3,7 +3,6 @@ package caribbeancom
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -12,7 +11,6 @@ import (
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/go-resty/resty/v2"
-	"github.com/javinizer/javinizer-go/internal/challengedetect"
 	"github.com/javinizer/javinizer-go/internal/httpclient"
 	"github.com/javinizer/javinizer-go/internal/logging"
 	"github.com/javinizer/javinizer-go/internal/models"
@@ -25,6 +23,7 @@ const defaultBaseURL = "https://www.caribbeancom.com"
 var (
 	movieIDTokenRegex  = regexp.MustCompile(`(?i)(?:^|[^0-9])(\d{6})[-_](\d{2,3})(?:[^0-9]|$)`)
 	movieIDFromPageRe  = regexp.MustCompile(`(?i)/moviepages/(\d{6}[-_]\d{3})/`)
+	otherStudioRegex   = regexp.MustCompile(`(?i)1pon|10mu|paco|caribpr|muramura`)
 	movieIDFromJSONRe  = regexp.MustCompile(`(?i)"movie_id"\s*:\s*"(\d{6}-\d{3})"`)
 	movieNullJSONRe    = regexp.MustCompile(`(?i)var\s+Movie\s*=\s*null`)
 	trailerURLJSONRe   = regexp.MustCompile(`(?i)"sample_flash_url"\s*:\s*"([^"]+)"`)
@@ -38,45 +37,30 @@ var (
 
 // scraper implements the Caribbeancom scraper.
 type scraper struct {
-	client        *resty.Client
-	enabled       bool
-	baseURL       string
-	language      string
-	proxyOverride *models.ProxyConfig
-	downloadProxy *models.ProxyConfig
-	rateLimiter   *ratelimit.Limiter
-	settings      models.ScraperSettings // stores the full settings for Config() method
+	client      *resty.Client
+	enabled     bool
+	baseURL     string
+	language    string
+	rateLimiter *ratelimit.Limiter
+	settings    models.ScraperSettings
 }
 
-// New creates a new Caribbeancom scraper.
-// newScraper creates a new Caribbeancom scraper.
 func newScraper(settings *models.ScraperSettings, globalProxy *models.ProxyConfig, globalFlareSolverr models.FlareSolverrConfig) *scraper {
 	result := httpclient.InitScraperClient(settings, globalProxy, globalFlareSolverr,
-		httpclient.WithScraperHeaders(httpclient.CombineHeaders(
+		httpclient.WithHeaders(httpclient.CombineHeaders(
 			httpclient.StandardHTMLHeaders(),
 			httpclient.UserAgentHeader(settings.UserAgent),
 			map[string]string{"Accept-Language": "ja,en-US;q=0.8,en;q=0.6"},
 		)),
 	)
-	client := result.Client
-
-	base := strings.TrimSpace(settings.BaseURL)
-	if base == "" {
-		base = defaultBaseURL
-	}
-	base = strings.TrimRight(base, "/")
-
-	lang := normalizeLanguage(settings.Language)
 
 	s := &scraper{
-		client:        client,
-		enabled:       settings.Enabled,
-		baseURL:       base,
-		language:      lang,
-		proxyOverride: settings.Proxy,
-		downloadProxy: settings.DownloadProxy,
-		rateLimiter:   ratelimit.NewLimiter(time.Duration(settings.RateLimit) * time.Millisecond),
-		settings:      *settings,
+		client:      result.Client,
+		enabled:     settings.Enabled,
+		baseURL:     scraperutil.ResolveBaseURL(settings.BaseURL, defaultBaseURL),
+		language:    normalizeLanguage(settings.Language),
+		rateLimiter: ratelimit.NewLimiter(time.Duration(settings.RateLimit) * time.Millisecond),
+		settings:    *settings,
 	}
 
 	if result.ProxyEnabled && strings.TrimSpace(result.ProxyProfile.URL) != "" {
@@ -86,43 +70,25 @@ func newScraper(settings *models.ScraperSettings, globalProxy *models.ProxyConfi
 	return s
 }
 
-// Name returns scraper identifier.
 func (s *scraper) Name() string { return "caribbeancom" }
 
-// IsEnabled returns whether scraper is enabled.
 func (s *scraper) IsEnabled() bool { return s.enabled }
 
-// Config returns the scraper's configuration
 func (s *scraper) Config() *models.ScraperSettings {
 	cloned := s.settings.Clone()
 	return &cloned
 }
 
-// Close cleans up resources held by the scraper
 func (s *scraper) Close() error {
 	return nil
 }
 
-// ResolveDownloadProxyForHost declares Caribbeancom-owned media hosts for downloader proxy routing.
 func (s *scraper) ResolveDownloadProxyForHost(host string) (*models.ProxyConfig, *models.ProxyConfig, bool) {
-	host = strings.ToLower(strings.TrimSpace(host))
-	if host == "" {
-		return nil, nil, false
-	}
-	if host == "caribbeancom.com" || strings.HasSuffix(host, ".caribbeancom.com") {
-		return s.settings.DownloadProxy, s.settings.Proxy, true
-	}
-	return nil, nil, false
+	return scraperutil.ResolveDownloadProxyForHost(host, &s.settings, "caribbeancom.com")
 }
 
-// ResolveSearchQuery normalizes Caribbeancom-style IDs from free-form input.
 func (s *scraper) CanHandleURL(rawURL string) bool {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	return host == "caribbeancom.com" || strings.HasSuffix(host, ".caribbeancom.com")
+	return scraperutil.URLMatchesHost(rawURL, "caribbeancom.com")
 }
 
 func (s *scraper) ExtractIDFromURL(urlStr string) (string, error) {
@@ -147,17 +113,8 @@ func (s *scraper) ScrapeURL(ctx context.Context, rawURL string) (*models.Scraper
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch Caribbeancom detail page: %w", err)
 	}
-	if status == 404 {
-		return nil, models.NewScraperNotFoundError("Caribbeancom", "page not found")
-	}
-	if status == 429 {
-		return nil, models.NewScraperStatusError("Caribbeancom", http.StatusTooManyRequests, "rate limited")
-	}
-	if status == 403 || status == 451 {
-		return nil, models.NewScraperStatusError("Caribbeancom", status, "access blocked")
-	}
-	if status != 200 {
-		return nil, models.NewScraperStatusError("Caribbeancom", status, fmt.Sprintf("Caribbeancom returned status code %d", status))
+	if err := scraperutil.CheckHTTPStatus("Caribbeancom", status); err != nil {
+		return nil, err
 	}
 
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(html))
@@ -180,6 +137,13 @@ func (s *scraper) ResolveSearchQuery(input string) (string, bool) {
 
 	if m := movieIDFromPageRe.FindStringSubmatch(input); len(m) > 1 {
 		return normalizeMovieID(m[1]), true
+	}
+	// 1Pondo, 10Musume, Pacopacomama, Caribbeancom Premium and Muramura
+	// number their releases MMDDYY-NNN too, and the same digits name a
+	// different Caribbeancom title, so an input that names one of those
+	// studios is not Caribbeancom's.
+	if otherStudioRegex.MatchString(input) {
+		return "", false
 	}
 	if m := movieIDTokenRegex.FindStringSubmatch(input); len(m) == 3 {
 		return normalizeMovieID(m[1] + "-" + m[2]), true
@@ -549,7 +513,7 @@ func parseReleaseDate(raw string) *time.Time {
 	}
 	raw = strings.ReplaceAll(raw, "/", "-")
 
-	for _, layout := range []string{"2006-01-02", "01-02-2006"} {
+	for _, layout := range []string{"2006-01-02", "2006-1-2", "01-02-2006", "1-2-2006"} {
 		if t, err := time.Parse(layout, raw); err == nil {
 			return &t
 		}
@@ -674,23 +638,5 @@ func (s *scraper) applyLanguage(rawURL string) string {
 }
 
 func (s *scraper) fetchPageCtx(ctx context.Context, targetURL string) (string, int, error) {
-	if err := s.rateLimiter.Wait(ctx); err != nil {
-		return "", 0, err
-	}
-
-	resp, err := s.client.R().SetContext(ctx).Get(targetURL)
-	if err != nil {
-		return "", 0, err
-	}
-
-	decoded := scraperutil.DecodeHTMLResponse(resp)
-
-	if resp.StatusCode() == 200 && challengedetect.IsCloudflareChallengePage(decoded) {
-		return "", resp.StatusCode(), models.NewScraperChallengeError(
-			"Caribbeancom",
-			"Caribbeancom returned a Cloudflare challenge page (request blocked; adjust proxy/IP)",
-		)
-	}
-
-	return decoded, resp.StatusCode(), nil
+	return scraperutil.FetchHTML(ctx, s.rateLimiter, s.client, targetURL, "Caribbeancom", true)
 }

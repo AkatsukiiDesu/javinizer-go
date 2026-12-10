@@ -151,11 +151,7 @@ test-short:
 # Run tests with race detector (critical for concurrent code)
 test-race:
 	@echo "Running race detector on concurrent packages..."
-	go test -race -v ./internal/worker/...
-	go test -race -v ./internal/downloader/...
-	go test -race -v ./internal/tui/...
-	go test -race -v ./internal/websocket/...
-	go test -race -v ./internal/api/...
+	go test -race -v ./internal/worker/... ./internal/downloader/... ./internal/tui/... ./internal/websocket/... ./internal/api/...
 
 # Run tests with verbose output
 test-verbose:
@@ -287,7 +283,10 @@ deps:
 
 # Install the binary
 install: web-build
-	./scripts/with_embedded_web.sh go build $(LDFLAGS) -o $(GOPATH)/bin/javinizer ./cmd/javinizer
+	@GOBIN_DIR="$$(go env GOBIN)"; \
+	if [ -z "$$GOBIN_DIR" ]; then GOBIN_DIR="$$(go env GOPATH | cut -d: -f1)/bin"; fi; \
+	mkdir -p "$$GOBIN_DIR" && \
+	./scripts/with_embedded_web.sh go build $(LDFLAGS) -o "$$GOBIN_DIR/javinizer" ./cmd/javinizer
 
 # Format code
 fmt:
@@ -420,8 +419,8 @@ test-e2e-review-load:
 # every /api endpoint they touch (including /api/v1/auth/status). Spec
 # layout lives under web/frontend/tests/frontend/ — see
 # playwright.frontend.config.ts header for the 4-suite distinction map.
-test-e2e-frontend:
-	cd web/frontend && npx playwright test --config=playwright.frontend.config.ts
+test-e2e-frontend: web-build
+	cd web/frontend && E2E_SKIP_BUILD=1 npx playwright test --config=playwright.frontend.config.ts
 
 # Static-flavor E2E suite — the SHIPPED deployment flavor: production
 # adapter-static build staged into web/dist (scripts/with_embedded_web.sh),

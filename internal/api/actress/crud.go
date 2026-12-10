@@ -120,50 +120,23 @@ func listActresses(deps ActressDeps) gin.HandlerFunc {
 			}
 		}
 
-		var actresses []models.Actress
-		var total int64
-
-		repo := deps.ActressRepo
-		if query == "" {
-			if filter != "" {
-				total, err = repo.CountFiltered(c.Request.Context(), filter)
-			} else {
-				total, err = repo.Count(c.Request.Context())
-			}
-			if err != nil {
-				c.JSON(http.StatusInternalServerError, contracts.ErrorResponse{Error: err.Error()})
-				return
-			}
-
-			if filter != "" {
-				actresses, err = repo.ListFiltered(c.Request.Context(), filter, limit, offset, sortBy, sortOrder)
-			} else {
-				actresses, err = repo.ListSorted(c.Request.Context(), limit, offset, sortBy, sortOrder)
-			}
-			if err != nil {
-				c.JSON(http.StatusInternalServerError, contracts.ErrorResponse{Error: err.Error()})
-				return
-			}
-		} else {
-			if filter != "" {
-				total, err = repo.CountSearchFiltered(c.Request.Context(), query, filter)
-			} else {
-				total, err = repo.CountSearch(c.Request.Context(), query)
-			}
-			if err != nil {
-				c.JSON(http.StatusInternalServerError, contracts.ErrorResponse{Error: err.Error()})
-				return
-			}
-
-			if filter != "" {
-				actresses, err = repo.SearchFiltered(c.Request.Context(), query, filter, limit, offset, sortBy, sortOrder)
-			} else {
-				actresses, err = repo.SearchPagedSorted(c.Request.Context(), query, limit, offset, sortBy, sortOrder)
-			}
-			if err != nil {
-				c.JSON(http.StatusInternalServerError, contracts.ErrorResponse{Error: err.Error()})
-				return
-			}
+		catalogQuery := database.ActressCatalogQuery{
+			Query:     query,
+			Filter:    filter,
+			Limit:     limit,
+			Offset:    offset,
+			SortBy:    sortBy,
+			SortOrder: sortOrder,
+		}
+		total, err := deps.ActressRepo.CountCatalog(c.Request.Context(), catalogQuery)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, contracts.ErrorResponse{Error: err.Error()})
+			return
+		}
+		actresses, err := deps.ActressRepo.ListCatalog(c.Request.Context(), catalogQuery)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, contracts.ErrorResponse{Error: err.Error()})
+			return
 		}
 
 		includeLang := strings.ToLower(strings.TrimSpace(c.Query("include_translations")))
@@ -416,34 +389,20 @@ type importSummaryResponse struct {
 
 func exportActresses(deps ActressDeps) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		// Stream the actress table to the response in chunks instead of
-		// materializing the entire table in memory. For a library with 100k+
-		// actresses, buffering every record would allocate hundreds of
-		// megabytes and risk OOM.
 		const chunkSize = 1000
+		offset := 0
+		chunk, err := deps.ActressRepo.List(c.Request.Context(), chunkSize, offset)
+		if err != nil {
+			core.RespondInternalError(c, err)
+			return
+		}
 		c.Header("Content-Type", "application/json")
 		enc := json.NewEncoder(c.Writer)
-		first := true
 		if _, err := c.Writer.Write([]byte("[")); err != nil {
 			return
 		}
-		offset := 0
-		for {
-			chunk, err := deps.ActressRepo.List(c.Request.Context(), chunkSize, offset)
-			if err != nil {
-				// Once the header/body has started we can no longer swap to a
-				// 500; log and stop writing so the client sees a truncated
-				// stream rather than a corrupt buffer.
-				if first {
-					core.RespondInternalError(c, err)
-					return
-				}
-				logging.Errorf("exportActresses: streaming aborted: %v", err)
-				return
-			}
-			if len(chunk) == 0 {
-				break
-			}
+		first := true
+		for len(chunk) > 0 {
 			for _, actress := range chunk {
 				if !first {
 					if _, err := c.Writer.Write([]byte(",")); err != nil {
@@ -456,6 +415,11 @@ func exportActresses(deps ActressDeps) gin.HandlerFunc {
 				first = false
 			}
 			offset += len(chunk)
+			chunk, err = deps.ActressRepo.List(c.Request.Context(), chunkSize, offset)
+			if err != nil {
+				logging.Errorf("exportActresses: streaming aborted: %v", err)
+				return
+			}
 		}
 		if _, err := c.Writer.Write([]byte("]")); err != nil {
 			return

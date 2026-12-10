@@ -54,7 +54,15 @@ func (d *Downloader) downloadCover(ctx context.Context, movie *models.Movie, des
 	tmplCtx := d.buildTemplateContext(movie, multipart)
 	destPath := d.pathResolver.ResolveFanartPath(movie, nil, true, tmplCtx, destDir)
 
-	return d.download(ctx, movie.Poster.CoverURL, destPath, MediaTypeCover, overwriteExisting, dedup, resolveDownloadLedger(options))
+	return d.downloadWithRetry(ctx, movie.Poster.CoverURL, destPath, MediaTypeCover, overwriteExisting, dedup, resolveDownloadLedger(options))
+}
+
+func shouldFallbackPosterToCover(ctx context.Context, err error, sourceWasCover bool, posterURL, coverURL string) bool {
+	if err == nil || sourceWasCover || coverURL == "" || coverURL == posterURL || ctx.Err() != nil {
+		return false
+	}
+	var sErr *statusError
+	return errors.As(err, &sErr) || isRetryableError(err)
 }
 
 func (d *Downloader) downloadPoster(ctx context.Context, movie *models.Movie, destDir string, multipart *MultipartInfo, options ...any) (finalResult *DownloadResult, finalErr error) {
@@ -103,7 +111,15 @@ func (d *Downloader) downloadPoster(ctx context.Context, movie *models.Movie, de
 		if !overwriteExisting {
 			releaseDownloadOwnerClaim(dedup, owner.logicalKey, owner.ownerKey)
 		}
-		return d.download(ctx, posterURL, destPath, MediaTypePoster, overwriteExisting, dedup, ledger, owner)
+		res, err := d.downloadWithRetry(ctx, posterURL, destPath, MediaTypePoster, overwriteExisting, dedup, ledger, owner)
+		if shouldFallbackPosterToCover(ctx, err, sourceWasCover, posterURL, movie.Poster.CoverURL) {
+			logging.Warnf("downloadPoster: poster download failed for %s (%v), falling back to cover", movie.ID, err)
+			fallbackMovie := movie.Clone()
+			fallbackMovie.Poster.PosterURL = ""
+			fallbackMovie.Poster.ShouldCropPoster = true
+			return d.downloadPoster(ctx, fallbackMovie, destDir, multipart, options...)
+		}
+		return res, err
 	}
 
 	result := &DownloadResult{
@@ -203,7 +219,13 @@ func (d *Downloader) downloadPoster(ctx context.Context, movie *models.Movie, de
 		}
 	}()
 
-	fullResult, err := d.download(ctx, posterURL, fullPath, MediaTypePoster, overwriteExisting, nil, ledger)
+	// The crop source keeps its original bytes: manual crop bounds are bound
+	// to its fingerprint, and the cropped poster is re-encoded anyway.
+	fullResult, err := d.downloadWithRetry(ctx, posterURL, fullPath, MediaTypePoster, overwriteExisting, nil, ledger, skipImageCompression{})
+	if !manualIntent && shouldFallbackPosterToCover(ctx, err, sourceWasCover, posterURL, movie.Poster.CoverURL) {
+		logging.Warnf("downloadPoster: poster download failed for %s (%v), falling back to cover", movie.ID, err)
+		fullResult, err = d.downloadWithRetry(ctx, movie.Poster.CoverURL, fullPath, MediaTypePoster, overwriteExisting, nil, ledger, skipImageCompression{})
+	}
 	fullResult.LocalPath = ""
 	if err != nil || !fullResult.Downloaded {
 		fullResult.Downloaded = false
@@ -274,6 +296,7 @@ func (d *Downloader) downloadPoster(ctx context.Context, movie *models.Movie, de
 		// posture (retain, never unlink on doubt) applies.
 		cropOK, cropIdentity = d.cropDownloadedPoster(verifiedSource, cropPath, bounds)
 		if cropOK {
+			fsutil.SetHiddenAttribute(d.fs, cropPath)
 			candidate = cropPath
 			cropped = true
 		}
@@ -297,6 +320,7 @@ func (d *Downloader) downloadPoster(ctx context.Context, movie *models.Movie, de
 			fullResult.Duration = time.Since(startTime)
 			return fullResult, fullResult.Error
 		}
+		fsutil.SetHiddenAttribute(d.fs, cropPath)
 		candidate = cropPath
 		// Wave-67: same producer-returned record for the auto-crop leg.
 		cropIdentity = installedIdentityFromFileInfo(cropInfo)
@@ -335,6 +359,16 @@ func (d *Downloader) downloadPoster(ctx context.Context, movie *models.Movie, de
 	// and the bind no longer authenticates against itself: the bind refuses
 	// typed (errStagedInputSubstituted), the substitute is preserved
 	// byte-intact, and the install/refusal posture below is unchanged.
+	// The crop source kept its original bytes; the crop itself is what gets
+	// installed, so the configured image limits apply to it. A fitted crop
+	// replaces the candidate with its own producer record (the old crop
+	// scratch is unlinked by the compressor while it still names the crop).
+	if candidate == cropPath && cropIdentity.known && d.shouldCompressImage(MediaTypePoster, nil) {
+		if fitted, _, fittedIdentity := d.compressDownloadedImage(cropPath, destPath, cropIdentity.size, posterURL); fitted != cropPath {
+			cropPath, candidate, cropIdentity = fitted, fitted, fittedIdentity
+		}
+	}
+
 	producerIdentity := fullIdentity
 	if candidate == cropPath {
 		producerIdentity = cropIdentity
@@ -619,7 +653,7 @@ func (d *Downloader) downloadExtrafanart(ctx context.Context, movie *models.Movi
 		}
 
 		destPath := filepath.Join(extrafanartDir, screenshot.filename)
-		result, err := d.download(ctx, screenshot.url, destPath, MediaTypeExtrafanart, overwriteExisting, dedup, resolveDownloadLedger(options))
+		result, err := d.downloadWithRetry(ctx, screenshot.url, destPath, MediaTypeExtrafanart, overwriteExisting, dedup, resolveDownloadLedger(options))
 		if err != nil {
 			result.Error = err
 		}
@@ -638,30 +672,7 @@ func (d *Downloader) downloadTrailer(ctx context.Context, movie *models.Movie, d
 	tmplCtx := d.buildTemplateContext(movie, multipart)
 	destPath := d.pathResolver.ResolveTrailerPath(movie, true, tmplCtx, destDir)
 
-	op := &retryableOperation{
-		initialDelay: 100 * time.Millisecond,
-		maxDelay:     10 * time.Second,
-	}
-
-	var lastResult *DownloadResult
-	retryErr := op.ExecuteWithRetry(ctx, func() error {
-		res, err := d.download(ctx, movie.TrailerURL, destPath, MediaTypeTrailer, overwriteExisting, dedup, resolveDownloadLedger(options))
-		if err == nil {
-			lastResult = res
-		}
-		return err
-	}, 2, redactURL(movie.TrailerURL))
-
-	if retryErr != nil {
-		return &DownloadResult{
-			URL:       movie.TrailerURL,
-			LocalPath: destPath,
-			Type:      MediaTypeTrailer,
-			Error:     retryErr,
-		}, retryErr
-	}
-
-	return lastResult, nil
+	return d.downloadWithRetry(ctx, movie.TrailerURL, destPath, MediaTypeTrailer, overwriteExisting, dedup, resolveDownloadLedger(options))
 }
 
 func (d *Downloader) downloadActressImages(ctx context.Context, movie *models.Movie, destDir string, options ...any) ([]DownloadResult, error) {
@@ -729,7 +740,7 @@ func (d *Downloader) downloadActressImages(ctx context.Context, movie *models.Mo
 			filename = fmt.Sprintf("%s.jpg", template.SanitizeFilename(image.name))
 		}
 		destPath := filepath.Join(actressDir, filename)
-		result, err := d.download(ctx, image.actress.ThumbURL, destPath, MediaTypeActress, overwriteExisting, dedup, resolveDownloadLedger(options))
+		result, err := d.downloadWithRetry(ctx, image.actress.ThumbURL, destPath, MediaTypeActress, overwriteExisting, dedup, resolveDownloadLedger(options))
 		if err != nil {
 			result.Error = err
 		}

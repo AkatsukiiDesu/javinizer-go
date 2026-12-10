@@ -217,18 +217,21 @@ func videoCollisionReview(rt *core.APIRuntime) gin.HandlerFunc {
 			c.JSON(http.StatusBadRequest, contracts.ErrorResponse{Error: err.Error()})
 			return
 		}
-		snap := rt.Snapshot()
 		job, ok := rt.Deps().GetJobStore().GetBatchJob(c.Param("id"))
 		if !ok {
 			c.JSON(http.StatusNotFound, contracts.ErrorResponse{Error: jobNotFoundMessage})
 			return
 		}
-		factory := snap.BatchJobFactory()
-		if factory == nil {
+		snap, snapErr := snapshotForJob(c.Request.Context(), rt, job)
+		if snapErr != nil {
+			core.RespondInternalError(c, snapErr)
+			return
+		}
+		if snap.BatchJobFactory() == nil {
 			c.JSON(http.StatusServiceUnavailable, contracts.ErrorResponse{Error: factoryUnavailableMessage})
 			return
 		}
-		cfg, err := resolveOrganizeApplyConfig(snap, factory, job, req)
+		cfg, err := resolveOrganizeApplyConfig(snap, job, req)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, contracts.ErrorResponse{Error: err.Error()})
 			return

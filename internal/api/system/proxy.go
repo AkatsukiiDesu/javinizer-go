@@ -3,6 +3,7 @@ package system
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -33,7 +34,20 @@ type ProxyTestResult struct {
 	TokenExpiresAt    int64
 }
 
-const defaultProxyTestURL = "https://httpbin.org/ip"
+const (
+	defaultProxyTestURL  = "https://httpbin.org/ip"
+	proxyTrustedCIDRsEnv = ssrf.ProxyTrustedCIDRsEnv
+)
+
+var hashProxyConfig = core.HashProxyConfig
+
+func proxyTrustedCIDRs() []*net.IPNet {
+	cidrs, invalid := ssrf.ProxyTrustedCIDRsFromEnv()
+	for _, entry := range invalid {
+		logging.Warnf("Ignoring invalid CIDR/IP in %s: %s", proxyTrustedCIDRsEnv, entry)
+	}
+	return cidrs
+}
 
 // testProxy godoc
 // @Summary Test proxy connectivity
@@ -70,8 +84,7 @@ func testProxy(rt *core.APIRuntime) gin.HandlerFunc {
 		preserveRedactedProxyProfiles(apiCfg.ProxyConfig.Profiles, req.Proxy.Profiles)
 
 		var result ProxyTestResult
-		switch req.Mode {
-		case "direct":
+		if req.Mode == "direct" {
 			proxyProfile := resolveProxyTestProfile(apiCfg.ProxyConfig, req.Proxy)
 
 			if !req.Proxy.Enabled || strings.TrimSpace(proxyProfile.URL) == "" {
@@ -79,19 +92,14 @@ func testProxy(rt *core.APIRuntime) gin.HandlerFunc {
 				return
 			}
 			result = TestDirectProxy(c.Request.Context(), targetURL, proxyProfile, apiCfg.ScraperUserAgent)
-
-		case "flaresolverr":
+		} else {
 			if !req.FlareSolverr.Enabled || strings.TrimSpace(req.FlareSolverr.URL) == "" {
 				c.JSON(http.StatusBadRequest, contracts.ErrorResponse{Error: "flaresolverr.enabled=true and flaresolverr.url are required for flaresolverr test"})
 				return
 			}
 			proxyProfile := resolveProxyTestProfile(apiCfg.ProxyConfig, req.Proxy)
 
-			result = TestFlareSolverr(targetURL, req.FlareSolverr, proxyProfile)
-
-		default:
-			c.JSON(http.StatusBadRequest, contracts.ErrorResponse{Error: "mode must be 'direct' or 'flaresolverr'"})
-			return
+			result = TestFlareSolverrCtx(c.Request.Context(), targetURL, req.FlareSolverr, proxyProfile)
 		}
 
 		// Issue verification token for successful tests
@@ -111,9 +119,9 @@ func testProxy(rt *core.APIRuntime) gin.HandlerFunc {
 						normalized.DefaultProfile = normalized.Profile
 					}
 					normalized.Profile = ""
-					configHash, hashErr = core.HashProxyConfig(normalized)
+					configHash, hashErr = hashProxyConfig(normalized)
 				} else {
-					configHash, hashErr = core.HashProxyConfig(req.FlareSolverr)
+					configHash, hashErr = hashProxyConfig(req.FlareSolverr)
 				}
 				if hashErr != nil {
 					logging.Warnf("failed to hash %s config: %v", req.Mode, hashErr)
@@ -175,18 +183,17 @@ func TestDirectProxy(ctx context.Context, targetURL string, proxyProfile *models
 		ProxyURL: httpclient.SanitizeProxyURL(proxyProfile.URL),
 	}
 
-	transport, err := httpclient.NewTransport(proxyProfile)
+	transport, err := httpclient.NewSSRFSafeTransport(proxyProfile, proxyTrustedCIDRs(), 30*time.Second)
 	if err != nil {
 		result.DurationMS = time.Since(start).Milliseconds()
 		result.Message = fmt.Sprintf("failed to create proxy transport: %v", err)
 		return result
 	}
 	defer transport.CloseIdleConnections()
-	ssrf.WrapTransportWithSSRFCheck(transport, 30*time.Second)
 
 	client := resty.New()
 	client.SetTimeout(30 * time.Second)
-	client.SetTransport(transport)
+	client.SetTransport(ssrf.NewPinnedProxyRoundTripper(transport, nil))
 	client.SetRedirectPolicy(resty.NoRedirectPolicy())
 
 	if userAgent == "" {
@@ -219,6 +226,11 @@ func TestDirectProxy(ctx context.Context, targetURL string, proxyProfile *models
 // It creates a FlareSolverr client, resolves the URL, and returns a ProxyTestResult
 // with the outcome. This function is side-effect-free and testable in isolation.
 func TestFlareSolverr(targetURL string, flareCfg models.FlareSolverrConfig, proxyProfile *models.ProxyProfile) ProxyTestResult {
+	return TestFlareSolverrCtx(context.Background(), targetURL, flareCfg, proxyProfile)
+}
+
+// TestFlareSolverrCtx tests FlareSolverr connectivity to a target URL using ctx.
+func TestFlareSolverrCtx(ctx context.Context, targetURL string, flareCfg models.FlareSolverrConfig, proxyProfile *models.ProxyProfile) ProxyTestResult {
 	start := time.Now()
 	result := ProxyTestResult{
 		ProxyURL:        httpclient.SanitizeProxyURL(proxyProfile.URL),
@@ -237,7 +249,13 @@ func TestFlareSolverr(targetURL string, flareCfg models.FlareSolverrConfig, prox
 		return result
 	}
 
-	html, cookies, err := restyResult.FlareSolverr.ResolveURL(targetURL)
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	ssrf.WrapTransportWithAllowedCIDRs(transport, proxyTrustedCIDRs(), 45*time.Second)
+	defer transport.CloseIdleConnections()
+	restyResult.FlareSolverr.SetTransport(transport)
+
+	html, cookies, err := restyResult.FlareSolverr.ResolveURLCtx(ctx, targetURL)
 	result.DurationMS = time.Since(start).Milliseconds()
 	if err != nil {
 		result.Message = fmt.Sprintf("flaresolverr request failed: %v", err)
@@ -264,6 +282,9 @@ func formatDirectProxyError(err error) string {
 	}
 
 	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "ssrf blocked") {
+		return base + ". Private/LAN proxy addresses are blocked by default. To allow a proxy on your local network, set the " + proxyTrustedCIDRsEnv + " environment variable (for example, " + proxyTrustedCIDRsEnv + "=192.168.1.0/24,172.16.0.0/12)."
+	}
 	if strings.Contains(msg, "method not allowed") || strings.Contains(msg, "proxyconnect") {
 		return base + ". The proxy URL appears to be a regular HTTP endpoint, not a forward proxy. Use an HTTP/SOCKS5 proxy host:port; use FlareSolverr only in FlareSolverr test mode."
 	}

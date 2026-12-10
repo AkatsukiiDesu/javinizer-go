@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/javinizer/javinizer-go/internal/database"
 	"github.com/javinizer/javinizer-go/internal/models"
 	"github.com/javinizer/javinizer-go/internal/organizer"
 	"github.com/javinizer/javinizer-go/internal/workflow"
@@ -32,9 +33,9 @@ func TestAuditOrganizeFailure_FailedResultWarningsRideHistoryMetadata(t *testing
 		},
 	}
 
-	auditOrganizeFailure(inputs, movie, "/in/w249b.mkv", result, assert.AnError, ApplyPhaseConfig{})
+	auditApply(inputs, ApplyPhaseConfig{}, movie, "/in/w249b.mkv", result, assert.AnError)
 
-	records, err := repos.HistoryRepo.FindByMovieID(context.Background(), "W249B-001")
+	records, err := repos.HistoryRepo.ListFiltered(context.Background(), database.HistoryFilter{MovieID: "W249B-001"}, 0, 0)
 	require.NoError(t, err)
 	require.Len(t, records, 1)
 	assert.Equal(t, models.HistoryStatusFailed, records[0].Status)

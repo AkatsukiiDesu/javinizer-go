@@ -74,7 +74,7 @@ func TestExtractActressesDeep2_JapaneseName(t *testing.T) {
 	html := `<div id="star-div"><a href="/star/1"><img title="田中麻美" src="https://example.com/thumb.jpg"></a></div>`
 	doc, _ := goquery.NewDocumentFromReader(strings.NewReader(html))
 
-	actresses := extractActresses(doc)
+	actresses := extractActresses(doc, "")
 	assert.Len(t, actresses, 1)
 	assert.Equal(t, "田中麻美", actresses[0].JapaneseName)
 }
@@ -83,7 +83,7 @@ func TestExtractActressesDeep2_WesternName(t *testing.T) {
 	html := `<div id="star-div"><a href="/star/1"><img title="Jane Smith" src="https://example.com/thumb.jpg"></a></div>`
 	doc, _ := goquery.NewDocumentFromReader(strings.NewReader(html))
 
-	actresses := extractActresses(doc)
+	actresses := extractActresses(doc, "")
 	assert.Len(t, actresses, 1)
 	assert.Equal(t, "Jane", actresses[0].FirstName)
 	assert.Equal(t, "Smith", actresses[0].LastName)
@@ -146,14 +146,6 @@ func TestApplyLanguageToURLDeep2_Japanese(t *testing.T) {
 	result := s.applyLanguageToURL("https://www.javbus.com/en/ABC-123")
 	assert.Contains(t, result, "/ja/")
 	assert.NotContains(t, result, "/en/")
-}
-
-func TestIdsMatchDeep2(t *testing.T) {
-	// idsMatch normalizes the candidate and checks if it equals or contains target
-	assert.True(t, idsMatch("ABC-123", "abc123")) // candidate is normalized
-	assert.False(t, idsMatch("", "abc123"))
-	assert.False(t, idsMatch("abc123", ""))
-	assert.False(t, idsMatch("ABC-123", "XYZ-456"))
 }
 
 func TestIsLikelyImageURLDeep2(t *testing.T) {

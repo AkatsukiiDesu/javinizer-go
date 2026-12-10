@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,6 +13,7 @@ import (
 	"github.com/javinizer/javinizer-go/internal/config"
 	"github.com/javinizer/javinizer-go/internal/database"
 	"github.com/javinizer/javinizer-go/internal/logging"
+	"github.com/javinizer/javinizer-go/internal/models"
 	"github.com/javinizer/javinizer-go/internal/scraper"
 	"github.com/javinizer/javinizer-go/internal/scraper/e2emock"
 	"github.com/javinizer/javinizer-go/internal/scraperutil"
@@ -67,6 +67,7 @@ type CoreDeps struct {
 
 	// r18DumpCloser holds the local r18.dev dump sidecar handle (when opened)
 	// so it can be released in Close().
+	r18DumpLookup      models.R18DevDumpLookup
 	r18DumpCloser      io.Closer
 	retiredRegistries  []*scraperutil.ScraperRegistry
 	retiredDumpClosers []io.Closer
@@ -112,14 +113,44 @@ func NewDependencies(cfg *config.Config) (*CoreDeps, error) {
 }
 
 var (
-	finalizeScrapersConfig = func(c *config.ScrapersConfig, reg *scraperutil.ScraperRegistry) error {
-		return c.Finalize(reg)
+	finalizeScrapersConfig = func(c *config.ScrapersConfig, resolver models.ScraperConfigResolverInterface) error {
+		return c.Finalize(resolver)
 	}
 	newScraperRegistryFrom = scraper.NewDefaultScraperRegistryFrom
 )
 
-func finalizeAndValidateScrapers(cfg *config.Config, reg *scraperutil.ScraperRegistry) error {
-	if err := finalizeScrapersConfig(&cfg.Scrapers, reg); err != nil {
+// UseE2EScrapers reports whether offline E2E mock scrapers are enabled via environment.
+func UseE2EScrapers() bool {
+	return os.Getenv("JAVINIZER_E2E_SCRAPERS") == "true"
+}
+
+// ApplyE2EScraperConfigIfEnabled overlays E2E mock scraper settings onto cfg when enabled.
+func ApplyE2EScraperConfigIfEnabled(cfg *config.Config) {
+	if cfg != nil && UseE2EScrapers() {
+		e2emock.ApplyToConfig(cfg)
+	}
+}
+
+// NewRegisteredScraperRegistry creates a scraper registry populated with either
+// the offline E2E mock scrapers or all production scrapers. When cfg is non-nil
+// and E2E scrapers are enabled, E2E scraper defaults are applied to cfg.
+func NewRegisteredScraperRegistry(cfg *config.Config) *scraperutil.ScraperRegistry {
+	reg := scraperutil.NewScraperRegistry()
+	if UseE2EScrapers() {
+		e2emock.Register(reg)
+		if cfg != nil {
+			e2emock.ApplyToConfig(cfg)
+		}
+	} else {
+		scraper.RegisterAll(reg)
+	}
+	return reg
+}
+
+// FinalizeAndValidateScrapers binds resolver to cfg.Scrapers, recomputes
+// configuration warnings, and validates per-scraper overrides.
+func FinalizeAndValidateScrapers(cfg *config.Config, resolver models.ScraperConfigResolverInterface) error {
+	if err := finalizeScrapersConfig(&cfg.Scrapers, resolver); err != nil {
 		return fmt.Errorf("failed to finalize scraper config: %w", err)
 	}
 	cfg.RecomputeWarnings()
@@ -135,15 +166,9 @@ func NewQueryOnlyDependencies(cfg *config.Config) (*CoreDeps, error) {
 		return nil, fmt.Errorf("config cannot be nil")
 	}
 
-	reg := scraperutil.NewScraperRegistry()
-	if os.Getenv("JAVINIZER_E2E_SCRAPERS") == "true" {
-		e2emock.Register(reg)
-		e2emock.ApplyToConfig(cfg)
-	} else {
-		scraper.RegisterAll(reg)
-	}
+	reg := NewRegisteredScraperRegistry(cfg)
 
-	if err := finalizeAndValidateScrapers(cfg, reg); err != nil {
+	if err := FinalizeAndValidateScrapers(cfg, reg); err != nil {
 		return nil, err
 	}
 
@@ -152,7 +177,7 @@ func NewQueryOnlyDependencies(cfg *config.Config) (*CoreDeps, error) {
 		logging.Warnf("%v", dumpErr)
 	}
 
-	registry, err := newScraperRegistryFrom(reg, scraper.ScraperRegistryConfigFromApp(cfg, reg.Names(), reg.GetAllDefaults()), newMemoryContentIDRepository(), r18DumpLookup)
+	registry, err := newScraperRegistryFrom(reg, scraper.ScraperRegistryConfigFromApp(cfg, reg.Names(), reg.GetAllDefaults()), newMemoryContentIDRepository(), r18DumpLookup, nil)
 	if err != nil {
 		_ = reg.Close()
 		if r18DumpCloser != nil {
@@ -161,7 +186,7 @@ func NewQueryOnlyDependencies(cfg *config.Config) (*CoreDeps, error) {
 		return nil, fmt.Errorf("failed to initialize scraper registry: %w", err)
 	}
 
-	deps := &CoreDeps{ScraperRegistry: registry, Logger: logging.GlobalLogger(), r18DumpCloser: r18DumpCloser}
+	deps := &CoreDeps{ScraperRegistry: registry, Logger: logging.GlobalLogger(), r18DumpLookup: r18DumpLookup, r18DumpCloser: r18DumpCloser}
 	deps.config.Store(cfg)
 	return deps, nil
 }
@@ -182,44 +207,14 @@ func NewDependenciesWithOptions(cfg *config.Config, opts *DependenciesOptions) (
 	if opts != nil && opts.DB != nil {
 		deps.DB = opts.DB
 	} else {
-		// Ensure database directory exists before opening database
-		// This prevents "unable to open database file" errors on clean installs
-		dbDir := filepath.Dir(cfg.Database.DSN)
-		if err := os.MkdirAll(dbDir, config.DirPerm); err != nil {
-			return nil, fmt.Errorf("failed to create database directory: %w", err)
-		}
-
-		// Initialize database
-		db, err := database.New(&database.Config{
-			Type:     cfg.Database.Type,
-			DSN:      cfg.Database.DSN,
-			LogLevel: cfg.Database.LogLevel,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("failed to initialize database: %w", err)
-		}
-
-		// Run startup migrations before initializing dependent services.
 		ctx := context.Background()
 		if opts != nil && opts.Ctx != nil {
 			ctx = opts.Ctx
 		}
-		if err := db.RunMigrationsOnStartup(ctx); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("failed to run migrations: %w", err)
+		db, err := OpenDB(ctx, cfg)
+		if err != nil {
+			return nil, err
 		}
-
-		// Seed default word replacements after migrations so both CLI and API
-		// paths get them. Previously this was only called in the API path,
-		// which was a latent bug in the CLI path.
-		database.SeedDefaultWordReplacements(ctx, database.NewWordReplacementRepository(db))
-
-		// Seed built-in actress alias mappings (well-known stage-name changes).
-		// Insert-only: user-curated aliases are never overwritten. Populated
-		// regardless of actress_database.enabled so the data is ready if the
-		// feature is later turned on; the aliasResolver only reads it when enabled.
-		database.SeedDefaultActressAliases(ctx, database.NewActressAliasRepository(db))
-
 		deps.DB = db
 		ownsDB = true
 	}
@@ -227,27 +222,16 @@ func NewDependenciesWithOptions(cfg *config.Config, opts *DependenciesOptions) (
 	// Use injected registry or create real one
 	if opts != nil && opts.ScraperRegistry != nil {
 		deps.ScraperRegistry = opts.ScraperRegistry
-		if err := finalizeAndValidateScrapers(cfg, opts.ScraperRegistry); err != nil {
+		if err := FinalizeAndValidateScrapers(cfg, opts.ScraperRegistry); err != nil {
 			if ownsDB {
 				_ = deps.DB.Close()
 			}
 			return nil, err
 		}
 	} else {
-		reg := scraperutil.NewScraperRegistry()
-		// E2E seam: when JAVINIZER_E2E_SCRAPERS=true, substitute the deterministic
-		// offline e2emock scraper for the full real-scraper set. Mirrors the
-		// JAVINIZER_E2E_AUTH hook used by the API E2E binary; lets the CLI e2e
-		// suite (test/e2e/cli) drive sort/scrape/info through the real binary
-		// without network access. Production runs are unaffected (env unset).
-		if os.Getenv("JAVINIZER_E2E_SCRAPERS") == "true" {
-			e2emock.Register(reg)
-			e2emock.ApplyToConfig(cfg)
-		} else {
-			scraper.RegisterAll(reg)
-		}
+		reg := NewRegisteredScraperRegistry(cfg)
 
-		if err := finalizeAndValidateScrapers(cfg, reg); err != nil {
+		if err := FinalizeAndValidateScrapers(cfg, reg); err != nil {
 			if ownsDB {
 				_ = deps.DB.Close()
 			}
@@ -265,8 +249,9 @@ func NewDependenciesWithOptions(cfg *config.Config, opts *DependenciesOptions) (
 		// Population is total: individual scraper constructor failures are logged
 		// and skipped by InitInstances. Keep validation errors above fallible,
 		// and transfer the registry and dump lifetime to CoreDeps on success.
-		registry := scraper.PopulateScraperRegistry(reg, scraper.ScraperRegistryConfigFromApp(cfg, reg.Names(), reg.GetAllDefaults()), database.NewContentIDMappingRepository(deps.DB), r18DumpLookup)
+		registry := scraper.PopulateScraperRegistry(reg, scraper.ScraperRegistryConfigFromApp(cfg, reg.Names(), reg.GetAllDefaults()), database.NewContentIDMappingRepository(deps.DB), r18DumpLookup, database.NewActressDMMIDLookup(database.NewActressRepository(deps.DB)))
 		deps.ScraperRegistry = registry
+		deps.r18DumpLookup = r18DumpLookup
 		deps.r18DumpCloser = r18DumpCloser
 	}
 
@@ -359,6 +344,17 @@ func (d *CoreDeps) SetConfig(cfg *config.Config) {
 	d.config.Store(cfg)
 }
 
+// GetRegistryOptional returns the current scraper registry or nil if unavailable (thread-safe).
+func (d *CoreDeps) GetRegistryOptional() *scraperutil.ScraperRegistry {
+	if d == nil {
+		return nil
+	}
+	d.mu.RLock()
+	reg := d.ScraperRegistry
+	d.mu.RUnlock()
+	return reg
+}
+
 // GetRegistry returns the current scraper registry (thread-safe).
 // Panics if ScraperRegistry is nil — this indicates a construction bug
 // (NewDependenciesWithOptions always initializes the registry).
@@ -404,6 +400,35 @@ func (d *CoreDeps) ReplaceReloadable(cfg *config.Config, registry *scraperutil.S
 	d.config.Store(cfg)
 }
 
+// GetR18DevDumpLookup returns the active r18.dev dump lookup if not closed.
+func (d *CoreDeps) GetR18DevDumpLookup() models.R18DevDumpLookup {
+	if d == nil {
+		return nil
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.closed {
+		return nil
+	}
+	return d.r18DumpLookup
+}
+
+// RetireRegistry retains a retired scraper registry until Close.
+func (d *CoreDeps) RetireRegistry(registry *scraperutil.ScraperRegistry) {
+	if d == nil || registry == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		_ = registry.Close()
+		return
+	}
+	if d.ScraperRegistry != registry {
+		d.retiredRegistries = append(d.retiredRegistries, registry)
+	}
+}
+
 // Close closes all resources held by the CoreDeps.
 // Call only after all requests and background consumers have stopped.
 func (d *CoreDeps) Close() error {
@@ -417,6 +442,8 @@ func (d *CoreDeps) Close() error {
 		closers := append(d.retiredDumpClosers, d.r18DumpCloser)
 		d.retiredRegistries = nil
 		d.retiredDumpClosers = nil
+		d.r18DumpLookup = nil
+		d.r18DumpCloser = nil
 		d.mu.Unlock()
 		for _, reg := range registries {
 			d.closeErr = errors.Join(d.closeErr, reg.Close())
@@ -439,6 +466,12 @@ func (d *CoreDeps) Close() error {
 // RetireR18DevDumpCloser keeps the previous handle alive for workflows holding
 // old registry snapshots. It is released by Close after consumers have stopped.
 func (d *CoreDeps) RetireR18DevDumpCloser(newCloser io.Closer) {
+	lookup, _ := newCloser.(models.R18DevDumpLookup)
+	d.RetireR18DevDump(lookup, newCloser)
+}
+
+// RetireR18DevDump retains the previous r18.dev dump closer until Close.
+func (d *CoreDeps) RetireR18DevDump(lookup models.R18DevDumpLookup, newCloser io.Closer) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
@@ -450,6 +483,7 @@ func (d *CoreDeps) RetireR18DevDumpCloser(newCloser io.Closer) {
 	if d.r18DumpCloser != nil {
 		d.retiredDumpClosers = append(d.retiredDumpClosers, d.r18DumpCloser)
 	}
+	d.r18DumpLookup = lookup
 	d.r18DumpCloser = newCloser
 }
 
@@ -463,6 +497,8 @@ func (d *CoreDeps) ReplaceR18DevDumpCloser(newCloser io.Closer) io.Closer {
 		return newCloser
 	}
 	old := d.r18DumpCloser
+	lookup, _ := newCloser.(models.R18DevDumpLookup)
+	d.r18DumpLookup = lookup
 	d.r18DumpCloser = newCloser
 	return old
 }

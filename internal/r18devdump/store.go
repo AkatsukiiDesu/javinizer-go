@@ -14,11 +14,10 @@ import (
 
 	"github.com/javinizer/javinizer-go/internal/logging"
 	"github.com/javinizer/javinizer-go/internal/models"
+	"github.com/javinizer/javinizer-go/internal/remasterid"
 
 	_ "github.com/mattn/go-sqlite3"
 )
-
-const channel003Prefix = "h_003"
 
 // dmmCDNBase is the host prefix for DMM image paths stored as relative paths
 // in the dump (e.g. "digital/video/118abw00013/118abw00013pl").
@@ -409,7 +408,9 @@ func (s *Store) loadMovie(ctx context.Context, where string, args ...any) (*mode
 	m.SiteID = siteID.String
 	m.ServiceCode = serviceCode.String
 
-	s.populateMovie(ctx, &m, makerID, labelID, seriesID)
+	if err := s.populateMovie(ctx, &m, makerID, labelID, seriesID); err != nil {
+		return nil, err
+	}
 	return &m, nil
 }
 
@@ -418,43 +419,94 @@ func (s *Store) loadMovie(ctx context.Context, where string, args ...any) (*mode
 // A missing row on a join is not an error (the movie simply has no
 // maker/director/etc.). A real query failure on a non-critical join is logged at
 // warn and the field degrades to nil/empty, so a single corrupt join table does
-// not force the entire movie back to rate-limit-prone HTTP.
-func (s *Store) populateMovie(ctx context.Context, m *models.DumpMovie, makerID, labelID, seriesID sql.NullString) {
-	if e, err := s.lookupNamedEntity(ctx, "makers", makerID); err != nil {
-		s.logJoinDegraded(m.ContentID, "maker", err)
-	} else {
-		m.Maker = e
+// not force the entire movie back to rate-limit-prone HTTP. Only cancellation
+// is returned.
+func (s *Store) populateMovie(ctx context.Context, m *models.DumpMovie, makerID, labelID, seriesID sql.NullString) error {
+	joins := []struct {
+		name string
+		fn   func() error
+	}{
+		{
+			name: "maker",
+			fn: func() error {
+				e, err := s.lookupNamedEntity(ctx, "makers", makerID)
+				if err == nil {
+					m.Maker = e
+				}
+				return err
+			},
+		},
+		{
+			name: "label",
+			fn: func() error {
+				e, err := s.lookupNamedEntity(ctx, "labels", labelID)
+				if err == nil {
+					m.Label = e
+				}
+				return err
+			},
+		},
+		{
+			name: "series",
+			fn: func() error {
+				e, err := s.lookupNamedEntity(ctx, "series", seriesID)
+				if err == nil {
+					m.Series = e
+				}
+				return err
+			},
+		},
+		{
+			name: "director",
+			fn: func() error {
+				d, err := s.lookupDirector(ctx, m.ContentID)
+				if err == nil {
+					m.Director = d
+				}
+				return err
+			},
+		},
+		{
+			name: "actresses",
+			fn: func() error {
+				a, err := s.lookupActresses(ctx, m.ContentID)
+				if err == nil {
+					m.Actresses = a
+				}
+				return err
+			},
+		},
+		{
+			name: "categories",
+			fn: func() error {
+				c, err := s.lookupCategories(ctx, m.ContentID)
+				if err == nil {
+					m.Categories = c
+				}
+				return err
+			},
+		},
+		{
+			name: "trailer",
+			fn: func() error {
+				t, err := s.lookupTrailer(ctx, m.ContentID)
+				if err == nil {
+					m.TrailerURL = t
+				}
+				return err
+			},
+		},
 	}
-	if e, err := s.lookupNamedEntity(ctx, "labels", labelID); err != nil {
-		s.logJoinDegraded(m.ContentID, "label", err)
-	} else {
-		m.Label = e
+
+	for _, j := range joins {
+		if err := j.fn(); err != nil {
+			s.logJoinDegraded(m.ContentID, j.name, err)
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
+		}
 	}
-	if e, err := s.lookupNamedEntity(ctx, "series", seriesID); err != nil {
-		s.logJoinDegraded(m.ContentID, "series", err)
-	} else {
-		m.Series = e
-	}
-	if d, err := s.lookupDirector(ctx, m.ContentID); err != nil {
-		s.logJoinDegraded(m.ContentID, "director", err)
-	} else {
-		m.Director = d
-	}
-	if a, err := s.lookupActresses(ctx, m.ContentID); err != nil {
-		s.logJoinDegraded(m.ContentID, "actresses", err)
-	} else {
-		m.Actresses = a
-	}
-	if c, err := s.lookupCategories(ctx, m.ContentID); err != nil {
-		s.logJoinDegraded(m.ContentID, "categories", err)
-	} else {
-		m.Categories = c
-	}
-	if t, err := s.lookupTrailer(ctx, m.ContentID); err != nil {
-		s.logJoinDegraded(m.ContentID, "trailer", err)
-	} else {
-		m.TrailerURL = t
-	}
+	return nil
 }
 
 // SetCandidateRows records whether the r18.dev scraper may build a full result
@@ -763,47 +815,31 @@ var dumpPaddedMarkerRegex = regexp.MustCompile(`^((?:T28|[A-Z]+))([0-9]+)([EZ]?)
 
 var dumpMarkerTailRegex = regexp.MustCompile(`^((?:T28|[A-Z]+)[0-9]+[EZ]?)(H|AI)$`)
 
-var dumpMarkerSeriesRegex = regexp.MustCompile(`^(?:[0-9]*(?:T28|[A-Z]+))$`)
 var dumpMarkerPinnedTailRegex = regexp.MustCompile(`^([0-9]+)([EZ]?)(HD|H|AI)$`)
 
-// dumpMarkerDisplayKey retains the display-series boundary that normalized
-// DVD keys erase. It mirrors the source's prefix-free compact T/T28 grammar;
-// a separated series always wins, and only number-leading zeros are padding.
 func dumpMarkerDisplayKey(id string) string {
-	upper := strings.ToUpper(strings.TrimSpace(id))
-	parts := strings.FieldsFunc(upper, func(r rune) bool {
-		return r == '-' || r == '_' || r == '.' || unicode.IsSpace(r)
-	})
+	lower := strings.ToLower(strings.TrimSpace(id))
 	var series, number, suffix, marker string
-	if len(parts) >= 2 && dumpMarkerSeriesRegex.MatchString(parts[0]) {
-		if m := dumpMarkerPinnedTailRegex.FindStringSubmatch(strings.Join(parts[1:], "")); m != nil {
-			series, number, suffix, marker = parts[0], m[1], m[2], m[3]
+	if seg, rest, ok := remasterid.SplitSeparatorSeriesTail(lower); ok {
+		if m := dumpMarkerPinnedTailRegex.FindStringSubmatch(strings.ToUpper(rest)); m != nil {
+			series, number, suffix, marker = strings.ToUpper(seg), m[1], m[2], m[3]
 		}
 	}
 	if series == "" {
-		m := dumpPaddedMarkerRegex.FindStringSubmatch(strings.Join(parts, ""))
+		m := dumpPaddedMarkerRegex.FindStringSubmatch(strings.ToUpper(remasterid.CompactSeparators(lower)))
 		if m == nil {
 			return ""
 		}
 		series, number, suffix, marker = m[1], m[2], m[3], m[4]
-		if series == "T28" && (len(number) == 3 || len(number) == 4) {
+		if series == "T28" && remasterid.T28TailDecodesTSeries(number) {
 			series, number = "T", "28"+number
 		}
 	}
-	if marker == "HD" {
-		marker = "H"
-	}
-	number = strings.TrimLeft(number, "0")
-	if number == "" {
-		number = "0"
-	}
-	return series + "/" + number + "/" + suffix + "/" + marker
+	return series + "/" + remasterid.TrimNumberZeros(number) + "/" + suffix + "/" + remasterid.FoldMarker(marker)
 }
 
 var dumpRawMarkerRegex = regexp.MustCompile(`^(\d*)((?:t28|[a-z]+))(\d+)([ez]?)(hd|ai|h)$`)
 
-// dumpRawMarkerEqual preserves established padding aliases without turning
-// candidate expansion into ownership of another catalog/channel or marker.
 func dumpRawMarkerEqual(left, right string) bool {
 	if strings.EqualFold(strings.TrimSpace(left), strings.TrimSpace(right)) {
 		return true
@@ -823,16 +859,12 @@ func dumpRawMarkerKey(id string) string {
 		return ""
 	}
 	series, number := m[2], m[3]
-	if series == t28Series {
+	if series == remasterid.T28Series {
 		if m[1] != "" {
-			// The same fixture-proven boundary as the source guard. Unknown
-			// prefixes cannot decide which digits are series versus number.
-			switch channel + m[1] {
-			case "9", "1", channel003Prefix:
-			default:
+			if !remasterid.IsProvenT28Prefix(channel + m[1]) {
 				return ""
 			}
-		} else if len(number) == 3 || len(number) == 4 {
+		} else if remasterid.T28TailDecodesTSeries(number) {
 			series, number = "t", "28"+number
 		}
 	}

@@ -34,7 +34,38 @@ describe('UnidentifiedFilesCard error rendering', () => {
 			});
 			expect(getByText(expected)).toBeTruthy();
 		});
+
+		it(`appends faulty scrapers for error_code=${code}`, () => {
+			const { container } = render(UnidentifiedFilesCard, {
+				props: {
+					failedResults: [makeResult({ error_code: code, error_scrapers: ['dmm', ' ', 'javdb'] })],
+					onSearchManually: () => {},
+				},
+			});
+			const p = container.querySelector('p.text-destructive');
+			expect(p?.textContent?.trim()).toBe(`${expected} (dmm, javdb)`);
+			expect(p?.getAttribute('title')).toBe(`${expected} (dmm, javdb)`);
+		});
 	}
+
+	it('names the artwork-only scrapers when no metadata scraper was selected', () => {
+		const { container } = render(UnidentifiedFilesCard, {
+			props: {
+				failedResults: [
+					makeResult({
+						error_code: 'no_metadata_source',
+						error: 'No metadata scraper selected (artwork-only scrapers: avchannel, xcity)',
+						error_scrapers: ['avchannel', 'xcity'],
+					}),
+				],
+				onSearchManually: () => {},
+			},
+		});
+		const p = container.querySelector('p.text-destructive');
+		expect(p?.textContent?.trim()).toBe(
+			'No metadata scraper selected, only artwork scrapers (avchannel, xcity)',
+		);
+	});
 
 	it('falls back to raw error string for unknown error_code', () => {
 		const { getByText } = render(UnidentifiedFilesCard, {

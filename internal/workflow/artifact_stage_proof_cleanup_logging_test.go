@@ -35,47 +35,39 @@ func (f *proofCleanupUnlinkFailureFS) LstatIfPossible(path string) (os.FileInfo,
 }
 
 func TestArtifactProofCleanupFailureIsWarned(t *testing.T) {
-	for _, lane := range []string{"cleanup", "sweep"} {
-		t.Run(lane, func(t *testing.T) {
-			parent := t.TempDir()
-			base := afero.NewOsFs()
-			root := filepath.Join(parent, artifactStageDirPrefix+"synthetic")
-			require.NoError(t, base.MkdirAll(root, 0755))
-			writeArtifactStageManifest(base, root)
-			logPath := filepath.Join(parent, "cleanup.log")
-			require.NoError(t, logging.InitLogger(&logging.Config{Level: "warn", Format: "json", Output: logPath}))
-			defer logging.CloseLogger()
-			fs := &proofCleanupUnlinkFailureFS{Fs: base, denied: true}
-			if lane == "cleanup" {
-				(&artifactStage{fs: fs, root: root}).cleanup()
-			} else {
-				markArtifactStageCompleted(base, root)
-				sweepArtifactStaging(fs, parent)
-			}
-			require.Equal(t, 1, fs.attempts)
-			entries, err := afero.ReadDir(base, parent)
-			require.NoError(t, err)
-			var proof string
-			for _, entry := range entries {
-				require.False(t, entry.IsDir())
-				if strings.HasSuffix(entry.Name(), artifactStageProofSuffix) {
-					proof = filepath.Join(parent, entry.Name())
-				}
-			}
-			require.NotEmpty(t, proof)
-			fs.denied = false
-			sweepArtifactStaging(fs, parent)
-			require.FileExists(t, proof)
-			logging.CloseLogger()
-			body, err := os.ReadFile(logPath)
-			require.NoError(t, err)
-			t.Logf("lane=%s proof_remove_attempts=%d residue=%s logfile=%s", lane, fs.attempts, proof, string(body))
-			var entry proofCleanupLogEntry
-			require.NoError(t, json.Unmarshal(body, &entry))
-			require.Equal(t, "warning", entry.Level)
-			require.Equal(t, fmt.Sprintf("artifact staging proof cleanup retained %s (staging tree removed): %v; preserve this sidecar for inspection", proof, os.ErrPermission), entry.Message)
-		})
+	parent := t.TempDir()
+	base := afero.NewOsFs()
+	root := filepath.Join(parent, artifactStageDirPrefix+"synthetic")
+	require.NoError(t, base.MkdirAll(root, 0755))
+	writeArtifactStageManifest(base, root)
+	logPath := filepath.Join(parent, "cleanup.log")
+	require.NoError(t, logging.InitLogger(&logging.Config{Level: "warn", Format: "json", Output: logPath}))
+	defer logging.CloseLogger()
+	fs := &proofCleanupUnlinkFailureFS{Fs: base, denied: true}
+	markArtifactStageCompleted(base, root)
+	sweepArtifactStaging(fs, parent)
+	require.Equal(t, 1, fs.attempts)
+	entries, err := afero.ReadDir(base, parent)
+	require.NoError(t, err)
+	var proof string
+	for _, entry := range entries {
+		require.False(t, entry.IsDir())
+		if strings.HasSuffix(entry.Name(), artifactStageProofSuffix) {
+			proof = filepath.Join(parent, entry.Name())
+		}
 	}
+	require.NotEmpty(t, proof)
+	fs.denied = false
+	sweepArtifactStaging(fs, parent)
+	require.FileExists(t, proof)
+	logging.CloseLogger()
+	body, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	t.Logf("proof_remove_attempts=%d residue=%s logfile=%s", fs.attempts, proof, string(body))
+	var entry proofCleanupLogEntry
+	require.NoError(t, json.Unmarshal(body, &entry))
+	require.Equal(t, "warning", entry.Level)
+	require.Equal(t, fmt.Sprintf("artifact staging proof cleanup retained %s (staging tree removed): %v; preserve this sidecar for inspection", proof, os.ErrPermission), entry.Message)
 }
 
 // Decode the structured message before comparing filesystem paths: log

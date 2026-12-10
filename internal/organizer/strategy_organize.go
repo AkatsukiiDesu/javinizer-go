@@ -240,12 +240,30 @@ func classifyExistingDestination(fs afero.Fs, src, dst string) destinationClassi
 		if srcErr != nil || (srcLstat && lstatSrc.Mode()&os.ModeSymlink != 0) || !os.SameFile(lstatSrc, lstatDst) {
 			return destinationClassification{Conflict: &PlanConflict{Path: dst, Kind: ConflictFile}}
 		}
+		if sameDirectoryEntry(fs, src, dst) {
+			return destinationClassification{Identical: true, SameInode: true}
+		}
 		return destinationClassification{SameInode: true}
 	}
 	if !errors.Is(dstErr, os.ErrNotExist) {
 		return destinationClassification{Err: fmt.Errorf("failed to check destination: %w", dstErr)}
 	}
 	return destinationClassification{}
+}
+
+func sameDirectoryEntry(fs afero.Fs, src, dst string) bool {
+	srcDirInfo, err1 := fs.Stat(filepath.Dir(src))
+	dstDirInfo, err2 := fs.Stat(filepath.Dir(dst))
+	if err1 != nil || err2 != nil || !os.SameFile(srcDirInfo, dstDirInfo) {
+		return false
+	}
+	srcBase := filepath.Base(src)
+	dstBase := filepath.Base(dst)
+	if srcBase == dstBase {
+		return true
+	}
+	dstDir := filepath.Dir(dst)
+	return fsutil.DestKeyForRoot(dstDir, srcBase) == fsutil.DestKeyForRoot(dstDir, dstBase)
 }
 
 // refuseExistingDestination is the unauthorized-lane classifier: identical
@@ -848,9 +866,7 @@ func (s *organizeStrategy) Execute(plan *OrganizePlan) (*OrganizeResult, error) 
 		// The crumb binds at the destruction, not the install success (F2):
 		// an authorized Remove displaced the resident even when the link
 		// install then refused — the failed result still carries the
-		// displacement disclosure for the console/eventlog/history consumers
-		// (cliBatchPostApply + the API PostApplyFunc read Warnings on Err!=nil
-		// lanes too — F4).
+		// displacement disclosure for the console/eventlog/history consumers.
 		if overwroteOccupiedDest {
 			result.Warnings = append(result.Warnings, authorizedOverwriteWarning(plan.TargetPath))
 		}

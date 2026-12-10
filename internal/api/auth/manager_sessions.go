@@ -28,11 +28,9 @@ func (m *AuthManager) Setup(username, password string) error {
 		return ErrAuthAlreadySet
 	}
 
-	params := argon2Params{
-		Memory:  defaultArgon2Memory,
-		Time:    defaultArgon2Time,
-		Threads: defaultArgon2Threads,
-		KeyLen:  defaultArgon2KeyLen,
+	params := m.argon2Params
+	if params.Memory == 0 {
+		params = defaultSetupArgon2Params
 	}
 
 	salt, err := m.randomBytes(saltLength)
@@ -66,20 +64,47 @@ func (m *AuthManager) Setup(username, password string) error {
 func (m *AuthManager) Login(username, password string, rememberMe bool) (string, error) {
 	normalizedUsername := strings.TrimSpace(username)
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.loginMu.Lock()
+	defer m.loginMu.Unlock()
 
+	m.mu.Lock()
 	if m.credentials == nil {
+		m.mu.Unlock()
 		return "", ErrAuthNotInitialized
 	}
 
 	now := m.nowFn()
 	m.pruneExpiredSessionsLocked(now)
 	if !m.disableRateLimit && now.Before(m.loginBlockedUntil) {
+		m.mu.Unlock()
 		return "", ErrLoginRateLimited
 	}
 
-	if !m.verifyCredentialsLocked(normalizedUsername, password) {
+	creds := storedCredentials{
+		Username: m.credentials.Username,
+		Salt:     append([]byte(nil), m.credentials.Salt...),
+		Hash:     append([]byte(nil), m.credentials.Hash...),
+		Params:   m.credentials.Params,
+	}
+	verifyFn := m.verifyCredentialsFn
+	m.mu.Unlock()
+
+	var valid bool
+	if verifyFn != nil {
+		valid = verifyFn(&creds, normalizedUsername, password)
+	} else {
+		valid = verifyCredentials(&creds, normalizedUsername, password)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	now = m.nowFn()
+	if !m.disableRateLimit && now.Before(m.loginBlockedUntil) {
+		return "", ErrLoginRateLimited
+	}
+
+	if !valid {
 		m.recordFailedLoginLocked(now)
 		return "", ErrInvalidCredentials
 	}
@@ -98,7 +123,7 @@ func (m *AuthManager) Login(username, password string, rememberMe bool) (string,
 	}
 
 	m.sessions[sessionID] = sessionRecord{
-		Username:   m.credentials.Username,
+		Username:   creds.Username,
 		ExpiresAt:  now.Add(ttl),
 		Persistent: rememberMe,
 	}
@@ -185,22 +210,22 @@ func (m *AuthManager) resetFailedLoginStateLocked() {
 	m.loginBlockedUntil = time.Time{}
 }
 
-func (m *AuthManager) verifyCredentialsLocked(username, password string) bool {
-	if m.credentials == nil {
+func verifyCredentials(creds *storedCredentials, username, password string) bool {
+	if creds == nil {
 		return false
 	}
 
 	passwordHash := argon2.IDKey(
 		[]byte(password),
-		m.credentials.Salt,
-		m.credentials.Params.Time,
-		m.credentials.Params.Memory,
-		m.credentials.Params.Threads,
-		m.credentials.Params.KeyLen,
+		creds.Salt,
+		creds.Params.Time,
+		creds.Params.Memory,
+		creds.Params.Threads,
+		creds.Params.KeyLen,
 	)
 
-	usernameMatch := subtle.ConstantTimeCompare([]byte(username), []byte(m.credentials.Username)) == 1
-	passwordMatch := subtle.ConstantTimeCompare(passwordHash, m.credentials.Hash) == 1
+	usernameMatch := subtle.ConstantTimeCompare([]byte(username), []byte(creds.Username)) == 1
+	passwordMatch := subtle.ConstantTimeCompare(passwordHash, creds.Hash) == 1
 
 	return usernameMatch && passwordMatch
 }
@@ -218,18 +243,17 @@ func (m *AuthManager) enforceSessionLimitLocked() {
 		var (
 			oldestSessionID string
 			oldestExpiry    time.Time
+			hasOldest       bool
 		)
 
 		for sessionID, session := range m.sessions {
-			if oldestSessionID == "" || session.ExpiresAt.Before(oldestExpiry) {
+			if !hasOldest || session.ExpiresAt.Before(oldestExpiry) {
 				oldestSessionID = sessionID
 				oldestExpiry = session.ExpiresAt
+				hasOldest = true
 			}
 		}
 
-		if oldestSessionID == "" {
-			return
-		}
 		delete(m.sessions, oldestSessionID)
 	}
 }

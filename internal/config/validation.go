@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -12,13 +13,16 @@ import (
 	"github.com/javinizer/javinizer-go/internal/operationmode"
 )
 
+// autoValue is the "auto" setting shared by ui.language and output.link_mode.
+const autoValue = "auto"
+
 // validateUILanguage checks that lang is "auto" or a syntactically valid BCP 47
 // tag. It does NOT reject unsupported-but-valid tags: runtimes resolve an exact
 // supported tag, then a supported base language, then English. Empty is treated
 // as "auto" for backward compatibility with old configs lacking the field.
 func validateUILanguage(lang string) error {
 	lang = strings.TrimSpace(lang)
-	if lang == "" || strings.EqualFold(lang, "auto") {
+	if lang == "" || strings.EqualFold(lang, autoValue) {
 		return nil
 	}
 	if _, err := language.Parse(lang); err != nil {
@@ -417,6 +421,29 @@ func validateConfigStructure(cfg *Config) error {
 		return fmt.Errorf("system.image_cache_max_size_mb must be >= 0 (0 disables the quota)")
 	}
 
+	if cfg.Server.Port < 0 || cfg.Server.Port > 65535 {
+		return fmt.Errorf("server.port must be between 0 and 65535")
+	}
+
+	if cfg.Matching.RegexEnabled && cfg.Matching.RegexPattern != "" {
+		if _, err := regexp.Compile(cfg.Matching.RegexPattern); err != nil {
+			return fmt.Errorf("file_matching.regex_pattern is invalid: %w", err)
+		}
+	}
+
+	if cfg.Logging.Level != "" {
+		switch strings.ToLower(cfg.Logging.Level) {
+		case "panic", "fatal", "error", "warn", "warning", "info", "debug", "trace":
+		default:
+			return fmt.Errorf("logging.level must be one of: trace, debug, info, warn, warning, error, fatal, panic")
+		}
+	}
+	switch strings.ToLower(cfg.Logging.Format) {
+	case "", "text", "json":
+	default:
+		return fmt.Errorf("logging.format must be one of: text, json")
+	}
+
 	// Validate logging rotation settings
 	if cfg.Logging.MaxSizeMB < 0 {
 		return fmt.Errorf("logging.max_size_mb must be >= 0")
@@ -451,6 +478,14 @@ func validateConfigStructure(cfg *Config) error {
 		}
 	}
 
+	mf := cfg.Output.MediaFormat
+	if mf.MaxImageWidth < 0 || mf.MaxImageHeight < 0 || mf.MaxImageSizeKB < 0 {
+		return fmt.Errorf("output.max_image_width, max_image_height and max_image_size_kb must be 0 (no limit) or positive")
+	}
+	if limited := mf.MaxImageWidth > 0 || mf.MaxImageHeight > 0 || mf.MaxImageSizeKB > 0; limited && (mf.ImageQuality < 1 || mf.ImageQuality > 100) {
+		return fmt.Errorf("output.image_quality must be between 1 and 100 when an image limit is set")
+	}
+
 	switch cfg.Output.MediaFormat.PosterFallbackMode {
 	case "", "legacy":
 	case "center", "fit":
@@ -483,7 +518,7 @@ func validateConfigStructure(cfg *Config) error {
 	}
 
 	switch strings.ToLower(strings.TrimSpace(cfg.Output.Operation.LinkMode)) {
-	case "", "auto", "hard", "soft", "none", "copy":
+	case "", autoValue, "hard", "soft", "none", "copy":
 	default:
 		return fmt.Errorf("output.link_mode must be one of: auto, hard, soft, none, copy (got %q)", cfg.Output.Operation.LinkMode)
 	}

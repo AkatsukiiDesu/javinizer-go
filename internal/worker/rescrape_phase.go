@@ -8,13 +8,13 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/javinizer/javinizer-go/internal/database"
 	"github.com/javinizer/javinizer-go/internal/logging"
 	"github.com/javinizer/javinizer-go/internal/models"
 	"github.com/javinizer/javinizer-go/internal/nfo"
 	"github.com/javinizer/javinizer-go/internal/panicutil"
 	"github.com/javinizer/javinizer-go/internal/poster"
 	"github.com/javinizer/javinizer-go/internal/scrape"
-	timeoutPkg "github.com/javinizer/javinizer-go/internal/timeout"
 	"github.com/javinizer/javinizer-go/internal/worker/resultstore"
 	"github.com/javinizer/javinizer-go/internal/workflow"
 	"github.com/spf13/afero"
@@ -63,25 +63,15 @@ func (p *rescrapePhase) ScrapeSingle(ctx context.Context, inputs rescrapePhaseIn
 				err = panicErr
 			}
 		}()
-		// Nest the overall scrape operation timeout (scrapers.request_timeout_seconds)
-		// inside the worker_timeout task context. The sooner deadline wins.
-		scrapeCtx := taskCtx
-		if inputs.Concurrency.RequestTimeout > 0 {
-			resolved := timeoutPkg.FromDuration(inputs.Concurrency.RequestTimeout, "config:scrapers.request_timeout_seconds")
-			logging.Debugf("Rescrape: applying request timeout %s (nested within worker_timeout)", resolved)
-			var scrapeCancel context.CancelFunc
-			scrapeCtx, scrapeCancel = context.WithTimeout(taskCtx, resolved.Duration)
-			defer scrapeCancel()
-		}
-		result, meta, err := wf.Scrape(scrapeCtx, cmd)
-		if scrapeCtx.Err() != nil && err == nil {
+		result, meta, err := wf.Scrape(taskCtx, cmd)
+		if taskCtx.Err() != nil && err == nil {
 			if result == nil {
 				result = &scrape.ScrapeResult{Status: scrape.StatusFailed, Message: scrapeTimeoutMessage}
 			} else {
 				result.Status = scrape.StatusFailed
 				result.Message = scrapeTimeoutMessage
 			}
-			err = scrapeCtx.Err()
+			err = taskCtx.Err()
 		}
 		return result, meta, err
 	}()
@@ -89,64 +79,109 @@ func (p *rescrapePhase) ScrapeSingle(ctx context.Context, inputs rescrapePhaseIn
 	return result, meta, scrapeErr
 }
 
-// provenanceLockedCommitter is implemented by familyKeyedResultMap: the
-// result commit and the provenance publish share ONE family-locked section
-// (codex r36 P1).
-type provenanceLockedCommitter interface {
-	CommitResultWithProvenance(filePath string, result *resultstore.MovieResult, expectedRevision uint64, prov *resultstore.ProvenanceData) error
+type rescrapeCommitter interface {
+	CommitRescrape(filePath string, result *resultstore.MovieResult, expectedRevision uint64, siblings map[string]uint64, prov *resultstore.ProvenanceData, beforeCommit func()) (map[string]uint64, error)
 }
 
-type provenanceRevisionLockedCommitter interface {
-	CommitResultWithProvenanceAndRevisions(filePath string, result *resultstore.MovieResult, expectedRevision uint64, prov *resultstore.ProvenanceData) (map[string]uint64, error)
-}
-
-type provenanceSetter interface {
-	SetProvenance(filePath string, prov *resultstore.ProvenanceData)
-}
-
-// commitResultWithProvenanceAndRevisions commits the rescrape result and
-// publishes its provenance, returning the family revisions captured at the
-// same commit boundary.
-func commitResultWithProvenanceAndRevisions(rm resultstore.ResultMapAccessor, filePath string, result *resultstore.MovieResult, rev uint64, prov *resultstore.ProvenanceData) (map[string]uint64, error) {
-	// Legacy provenance committers promise only edit-lock ordering, not a
-	// coherent reader snapshot. Only the concrete family wrapper may delegate
-	// the evidence capability check to its underlying result store.
-	if _, family := rm.(*familyKeyedResultMap); !family {
-		if _, atomic := rm.(resultstore.AtomicResultCommitter); !atomic && requiresAtomicEvidence(rm, filePath, prov) {
-			return nil, fmt.Errorf("offline evidence unavailable: result store does not support atomic publication")
-		}
+func commitResultWithProvenanceAndRevisions(rm resultstore.Store, filePath string, result *resultstore.MovieResult, rev uint64, siblings map[string]uint64, prov *resultstore.ProvenanceData, beforeCommit ...func()) (map[string]uint64, error) {
+	var hook func()
+	if len(beforeCommit) > 0 {
+		hook = beforeCommit[0]
 	}
-	if pc, ok := rm.(provenanceRevisionLockedCommitter); ok {
-		return pc.CommitResultWithProvenanceAndRevisions(filePath, result, rev, prov)
+	if rc, ok := rm.(rescrapeCommitter); ok {
+		return rc.CommitRescrape(filePath, result, rev, siblings, prov, hook)
 	}
-	if atomic, ok := rm.(resultstore.AtomicResultCommitter); ok {
-		if err := atomic.CommitResultAndProvenance(filePath, result, rev, prov); err != nil {
-			return nil, err
-		}
-		return familyRevisionSnapshotFromResultMap(rm, filePath), nil
-	}
-	if prov != nil {
-		if pc, ok := rm.(provenanceLockedCommitter); ok {
-			if err := pc.CommitResultWithProvenance(filePath, result, rev, prov); err != nil {
-				return nil, err
-			}
-			return familyRevisionSnapshotFromResultMap(rm, filePath), nil
-		}
-	}
-	if err := rm.CommitResult(filePath, result, rev); err != nil {
+	if err := commitRescrapeFamily(rm, filePath, result, rev, siblings, prov, hook); err != nil {
 		return nil, err
-	}
-	// Zero-value provenance carries no attribution — skip the write entirely
-	// (matches the retired controller tail's "any source non-nil" gate).
-	if prov != nil && (prov.FieldSources != nil || prov.ActressSources != nil || prov.ScraperResults != nil) {
-		if ps, ok := rm.(provenanceSetter); ok {
-			ps.SetProvenance(filePath, prov)
-		}
 	}
 	return familyRevisionSnapshotFromResultMap(rm, filePath), nil
 }
 
-func (p *rescrapePhase) CompleteRescrape(inputs rescrapePhaseInputs, filePath string, result *resultstore.MovieResult, capturedRevision uint64, movieID string, _ string, prov *resultstore.ProvenanceData) (*RescrapeResult, error) {
+// familySiblingRevisions returns the other parts of filePath's movie, keyed by
+// path, at their current revisions. Membership matches a manual family save:
+// every result indexed under the file's matched movie ID that holds a movie.
+func familySiblingRevisions(rm resultstore.Store, filePath, fallbackMovieID string) map[string]uint64 {
+	if rm == nil {
+		return nil
+	}
+	familyID := fallbackMovieID
+	if cur, err := rm.GetMovieResult(filePath); err == nil && cur != nil && cur.FileMatchInfo.MovieID != "" {
+		familyID = cur.FileMatchInfo.MovieID
+	}
+	if strings.TrimSpace(familyID) == "" {
+		return nil
+	}
+	var siblings map[string]uint64
+	for _, fp := range rm.FindFilePathsForMovieID(familyID) {
+		if fp == filePath {
+			continue
+		}
+		cur, err := rm.GetMovieResult(fp)
+		if err != nil || cur == nil || cur.Movie == nil {
+			continue
+		}
+		if siblings == nil {
+			siblings = make(map[string]uint64)
+		}
+		siblings[fp] = cur.Revision
+	}
+	return siblings
+}
+
+// commitRescrapeFamily commits result to filePath and the same movie to each
+// sibling part. Apply organizes every part from its own result, so a part left
+// behind would be filed with stale metadata. With siblings or a hook, every
+// revision is checked before the first write, so the family lands whole or not
+// at all; otherwise the store's own revision check decides.
+func commitRescrapeFamily(rm resultstore.Store, filePath string, result *resultstore.MovieResult, rev uint64, siblings map[string]uint64, prov *resultstore.ProvenanceData, beforeCommit func()) error {
+	parts := make(map[string]*resultstore.MovieResult, len(siblings))
+	if result != nil && (beforeCommit != nil || len(siblings) > 0) {
+		expected := map[string]uint64{filePath: rev}
+		for fp, sibRev := range siblings {
+			expected[fp] = sibRev
+		}
+		siblingFMI := make(map[string]models.FileMatchInfo, len(siblings))
+		for fp, want := range expected {
+			curRev := uint64(0)
+			cur, err := rm.GetMovieResult(fp)
+			if err == nil && cur != nil {
+				curRev = cur.Revision
+			}
+			if curRev != want || (fp != filePath && cur == nil) {
+				return fmt.Errorf("conflict: expected revision %d for %s, got %d", want, fp, curRev)
+			}
+			if fp != filePath {
+				siblingFMI[fp] = cur.FileMatchInfo
+			}
+		}
+		if beforeCommit != nil {
+			beforeCommit()
+		}
+		for fp, fmi := range siblingFMI {
+			part := result.Clone()
+			part.FileMatchInfo = fmi
+			if part.Movie != nil && fmi.Name != "" {
+				part.Movie.OriginalFileName = fmi.Name
+			}
+			parts[fp] = part
+		}
+	}
+	if err := rm.CommitResultAndProvenance(filePath, result, rev, prov); err != nil {
+		return err
+	}
+	for fp, part := range parts {
+		if err := rm.CommitResultAndProvenance(fp, part, siblings[fp], prov); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *rescrapePhase) CompleteRescrape(inputs rescrapePhaseInputs, filePath string, result *resultstore.MovieResult, capturedRevision uint64, movieID string, oldMovieID string, prov *resultstore.ProvenanceData) (*RescrapeResult, error) {
+	return p.completeRescrapeWithHook(inputs, filePath, result, capturedRevision, nil, movieID, oldMovieID, prov, nil)
+}
+
+func (p *rescrapePhase) completeRescrapeWithHook(inputs rescrapePhaseInputs, filePath string, result *resultstore.MovieResult, capturedRevision uint64, siblings map[string]uint64, movieID string, _ string, prov *resultstore.ProvenanceData, onAuthorizedCommit func()) (*RescrapeResult, error) {
 	if inputs.ResultMap.IsGone() {
 		return &RescrapeResult{Status: models.RescrapeStatusGone}, nil
 	}
@@ -159,13 +194,7 @@ func (p *rescrapePhase) CompleteRescrape(inputs rescrapePhaseInputs, filePath st
 		result.FileMatchInfo = info
 	}
 
-	// Atomically commit the result (handles locking, revision increment, progress recalculation).
-	// CommitResult performs an atomic revision check to guard against races.
-	// Revision conflicts (TOCTOU race or stale capturedRevision) are handled via
-	// models.RescrapeStatusConflict — no error is returned. Real system errors are propagated.
-	// Result + provenance commit as one keyed leg where the seam supports it
-	// (codex r36 P1) — see commitResultWithProvenance.
-	revisions, commitErr := commitResultWithProvenanceAndRevisions(inputs.ResultMap, filePath, result, capturedRevision, prov)
+	revisions, commitErr := commitResultWithProvenanceAndRevisions(inputs.ResultMap, filePath, result, capturedRevision, siblings, prov, onAuthorizedCommit)
 	if commitErr != nil {
 		if strings.HasPrefix(commitErr.Error(), "conflict:") {
 			return &RescrapeResult{Status: models.RescrapeStatusConflict}, nil
@@ -223,7 +252,7 @@ type rescrapeGenScope struct {
 // a winner's concurrent commit references the same ID — excluding the losing
 // file alone still lets its closeout delete committed bytes. Any reference
 // (Movie.ID or matcher alias, case-folded) ⇒ the bytes are owned, never ours.
-func anyResultUsesMovieID(acc resultstore.ResultMapAccessor, movieID string) bool {
+func anyResultUsesMovieID(acc resultstore.Store, movieID string) bool {
 	if acc == nil || movieID == "" {
 		return false
 	}
@@ -289,7 +318,7 @@ func closeoutRescrapePosterBytes(inputs rescrapePhaseInputs, scope *rescrapeGenS
 			// content — never rewind: dispose the obsolete parked copy.
 			return false, false
 		}
-		return shaContentHex(data) == sha, false
+		return poster.SHA256Hex(data) == sha, false
 	}
 	scope.parked.restore(verify)
 	if rescrapeOwnsPosterLegs(inputs, scope, mr, mv.ID) {
@@ -309,7 +338,7 @@ func closeoutRescrapePosterBytes(inputs rescrapePhaseInputs, scope *rescrapeGenS
 				if rdErr != nil {
 					continue
 				}
-				if shaContentHex(data) != want {
+				if poster.SHA256Hex(data) != want {
 					continue
 				}
 				if rmErr := inputs.Fs.Remove(lp); rmErr != nil && !os.IsNotExist(rmErr) {
@@ -438,7 +467,7 @@ func withRescrapeStatus(lc rescrapeLifecycle, fn func(scope *rescrapeGenScope) (
 				// audit F-R18-1: in-flight generation marker — a sibling op's
 				// uncommitted bytes sit at this ID's canonical names; row-only
 				// orphan probing structurally cannot see them. Skip it.
-				if inFlight, perr := rescrapeInFlightBackupPresent(lc.inputs.Fs, pdir, id); perr != nil {
+				if inFlight, perr := poster.HasParkedRescrapeConflict(lc.inputs.Fs, pdir, id); perr != nil {
 					logging.Warnf("orphan sweep marker probe for %s failed (%v) — kept (undecidable)", id, perr)
 					continue
 				} else if inFlight {
@@ -511,7 +540,7 @@ func (p *rescrapePhase) Rescrape(ctx context.Context, inputs rescrapePhaseInputs
 		var capturedRevision uint64
 		var oldMovieID string
 		if inputs.ResultMap != nil {
-			capturedRevision = inputs.Finder.GetRevision(cmd.FilePath)
+			capturedRevision = inputs.ResultMap.GetRevision(cmd.FilePath)
 			currentMovieID := inputs.ResultMap.GetCurrentMovieID(cmd.FilePath)
 			if currentMovieID != "" {
 				oldMovieID = currentMovieID
@@ -524,11 +553,12 @@ func (p *rescrapePhase) Rescrape(ctx context.Context, inputs rescrapePhaseInputs
 		}
 	} else {
 		var err error
-		lookup, err = inputs.Finder.FindFileForMovieID(cmd.MovieID)
+		lookup, err = inputs.ResultMap.FindFileForMovieID(cmd.MovieID)
 		if err != nil {
 			return nil, err
 		}
 	}
+	siblings := familySiblingRevisions(inputs.ResultMap, lookup.FilePath, lookup.OldMovieID)
 
 	var prov *resultstore.ProvenanceData
 	var movieResult *resultstore.MovieResult
@@ -706,7 +736,7 @@ func (p *rescrapePhase) Rescrape(ctx context.Context, inputs rescrapePhaseInputs
 				scope.genSHA = map[string]string{}
 				for _, lp := range []string{filepath.Join(pdir2, movieResult.Movie.ID+fullImageSuffix), filepath.Join(pdir2, movieResult.Movie.ID+jpgExtension)} {
 					if data, rerr := afero.ReadFile(inputs.Fs, lp); rerr == nil {
-						scope.genSHA[filepath.Base(lp)] = shaContentHex(data)
+						scope.genSHA[filepath.Base(lp)] = poster.SHA256Hex(data)
 						continue
 					} else if !os.IsNotExist(rerr) {
 						// codex cloud P2: a TRANSIENT fingerprint read failure must
@@ -760,8 +790,12 @@ func (p *rescrapePhase) Rescrape(ctx context.Context, inputs rescrapePhaseInputs
 		// with existing) or in the unified establishScrapedBaseline call below
 		// (non-merge, or merge-enabled with no prior result).
 		baselineFromScraped := true
+		var scrapedActresses []models.Actress
+		var scrapedCredits []models.MovieCredit
 		if cmd.MergeEnabled && movieResult.Movie != nil && inputs.ResultMap != nil {
 			if existing, getErr := inputs.ResultMap.GetMovieResult(lookup.FilePath); getErr == nil && existing != nil && existing.Movie != nil {
+				scrapedActresses = append([]models.Actress(nil), movieResult.Movie.Actresses...)
+				scrapedCredits = append([]models.MovieCredit(nil), movieResult.Movie.Credits...)
 				movieResult.Movie = mergeRescrapeMovie(existing.Movie, movieResult.Movie, cmd.Merge, lookup.FilePath)
 				baselineFromScraped = false // mergeRescrapeMovie already established it
 			}
@@ -781,8 +815,15 @@ func (p *rescrapePhase) Rescrape(ctx context.Context, inputs rescrapePhaseInputs
 		// engine incidentally dropping the runtime-only field.
 		clearPosterCropGeometry(movieResult.Movie)
 
+		var persistMerged func()
+		if !baselineFromScraped && inputs.MovieRepo != nil && movieResult.Movie != nil && strings.TrimSpace(movieResult.Movie.ContentID) != "" {
+			persistMerged = func() {
+				persistMergedRescrapeMovie(ctx, inputs.MovieRepo, movieResult.Movie, scrapedActresses, scrapedCredits)
+			}
+		}
+
 		// Commit result (provenance rides the same keyed section via prov).
-		outcome, commitErr := p.CompleteRescrape(inputs, lookup.FilePath, movieResult, lookup.CapturedRevision, newMovieID, lookup.OldMovieID, prov)
+		outcome, commitErr := p.completeRescrapeWithHook(inputs, lookup.FilePath, movieResult, lookup.CapturedRevision, siblings, newMovieID, lookup.OldMovieID, prov, persistMerged)
 		if commitErr != nil {
 			return nil, movieResult, commitErr
 		}
@@ -800,6 +841,27 @@ func (p *rescrapePhase) Rescrape(ctx context.Context, inputs rescrapePhaseInputs
 	}
 
 	return outcome, nil
+}
+
+func persistMergedRescrapeMovie(ctx context.Context, repo database.MovieRepositoryInterface, movie *models.Movie, scrapedActresses []models.Actress, scrapedCredits []models.MovieCredit) {
+	renderCredits, hasRenderCredits := movie.RenderingCredits()
+	toPersist := movie.Clone()
+	toPersist.Actresses = scrapedActresses
+	toPersist.Credits = scrapedCredits
+	toPersist.SkipCreditReconcile = len(scrapedCredits) > 0
+	saved, err := repo.Upsert(ctx, toPersist)
+	if err != nil {
+		logging.Warnf("[Rescrape] failed to persist merged movie %s: %v", movie.ContentID, err)
+		return
+	}
+	if saved == nil {
+		return
+	}
+	movie.RenderGeneration = saved.RenderGeneration
+	movie.Credits = append([]models.MovieCredit(nil), saved.Credits...)
+	if hasRenderCredits {
+		movie.SetRenderCredits(renderCredits)
+	}
 }
 
 // mergeRescrapeMovie merges a freshly scraped Movie into the existing one for

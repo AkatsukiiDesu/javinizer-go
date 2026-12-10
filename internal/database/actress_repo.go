@@ -95,6 +95,7 @@ func (r *ActressRepository) Update(ctx context.Context, actress *models.Actress)
 			*actress = current
 			return nil
 		}
+		actress.AmbiguityQuarantined = current.AmbiguityQuarantined
 		if err := tx.Save(actress).Error; err != nil {
 			return wrapDBErr("update", fmt.Sprintf("actress %s", actress.JapaneseName), err)
 		}
@@ -399,83 +400,6 @@ func (r *ActressRepository) List(ctx context.Context, limit, offset int) ([]mode
 		return nil, wrapDBErr("list", "actresses", err)
 	}
 	return actresses, nil
-}
-
-// ListSorted returns a page of actresses ordered by the validated sortBy and
-// sortOrder columns.
-func (r *ActressRepository) ListSorted(ctx context.Context, limit, offset int, sortBy, sortOrder string) ([]models.Actress, error) {
-	var actresses []models.Actress
-
-	sortBy, sortOrder, err := normalizeActressSort(sortBy, sortOrder)
-	if err != nil {
-		return nil, err
-	}
-	dbq := r.catalogQuery(ctx)
-	for _, clause := range actressOrderClauses(sortBy, sortOrder) {
-		dbq = dbq.Order(clause)
-	}
-
-	err = dbq.Limit(limit).Offset(offset).Find(&actresses).Error
-	if err != nil {
-		return nil, wrapDBErr("find", "actresses", err)
-	}
-	return actresses, nil
-}
-
-// SearchPaged returns a page of actresses whose names match the query, ordered
-// by the default sort.
-func (r *ActressRepository) SearchPaged(ctx context.Context, query string, limit, offset int) ([]models.Actress, error) {
-	var actresses []models.Actress
-
-	searchPattern := "%" + query + "%"
-	err := r.catalogQuery(ctx).Where(actressSearchCondition,
-		searchPattern, searchPattern, searchPattern, searchPattern).
-		Order("japanese_name ASC, last_name ASC, first_name ASC, id ASC").
-		Limit(limit).
-		Offset(offset).
-		Find(&actresses).Error
-	if err != nil {
-		return nil, wrapDBErr("search", "actresses", err)
-	}
-	return actresses, nil
-}
-
-// SearchPagedSorted returns a page of actresses matching the query, ordered by
-// the validated sortBy and sortOrder columns.
-func (r *ActressRepository) SearchPagedSorted(ctx context.Context, query string, limit, offset int, sortBy, sortOrder string) ([]models.Actress, error) {
-	var actresses []models.Actress
-
-	sortBy, sortOrder, err := normalizeActressSort(sortBy, sortOrder)
-	if err != nil {
-		return nil, err
-	}
-	searchPattern := "%" + query + "%"
-
-	dbq := r.catalogQuery(ctx).Where(actressSearchCondition,
-		searchPattern, searchPattern, searchPattern, searchPattern)
-	for _, clause := range actressOrderClauses(sortBy, sortOrder) {
-		dbq = dbq.Order(clause)
-	}
-
-	err = dbq.Limit(limit).Offset(offset).Find(&actresses).Error
-	if err != nil {
-		return nil, wrapDBErr("search", "actresses", err)
-	}
-	return actresses, nil
-}
-
-// CountSearch returns the number of actresses whose names match the query.
-func (r *ActressRepository) CountSearch(ctx context.Context, query string) (int64, error) {
-	var count int64
-	searchPattern := "%" + query + "%"
-	err := r.catalogQuery(ctx).Model(&models.Actress{}).
-		Where(actressSearchCondition,
-			searchPattern, searchPattern, searchPattern, searchPattern).
-		Count(&count).Error
-	if err != nil {
-		return 0, wrapDBErr("count", "search actresses", err)
-	}
-	return count, nil
 }
 
 // Search returns up to 50 actresses matching the query, or up to 100 when
@@ -1080,9 +1004,10 @@ func fillEmptyActressFields(existing, incoming *models.Actress) {
 // time that hold no credits and no aliases. Returns the pruned count.
 func (r *ActressRepository) DeleteStaleCandidates(ctx context.Context, olderThan time.Time) (int64, error) {
 	var pruned int64
+	cutoff := olderThan.UTC().Format(sqliteTimeFormat)
 	err := r.GetDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var candidates []models.Actress
-		if err := tx.Where("verified = ? AND updated_at < ?", false, olderThan).Where("NOT " + candidateDismissalExists).Order("id").Find(&candidates).Error; err != nil {
+		if err := tx.Where("verified = ? AND datetime(updated_at) < datetime(?)", false, cutoff).Where("NOT " + candidateDismissalExists).Order("id").Find(&candidates).Error; err != nil {
 			return wrapDBErr("list", "stale candidates", err)
 		}
 		for i := range candidates {
@@ -1106,7 +1031,7 @@ WHERE actress_id = ?
 DELETE FROM actresses
 WHERE id = ?
   AND verified = 0
-  AND updated_at < ?
+  AND datetime(updated_at) < datetime(?)
   AND NOT EXISTS (SELECT 1 FROM actress_candidate_dismissals d WHERE d.actress_id = actresses.id)
   AND id NOT IN (SELECT DISTINCT actress_id FROM movie_credits)
   AND NOT EXISTS (
@@ -1120,7 +1045,7 @@ WHERE id = ?
       WHERE mr.source_actress_id = actresses.id
          OR mr.target_actress_id = actresses.id
   )`
-			args := []interface{}{candidates[i].ID, olderThan}
+			args := []interface{}{candidates[i].ID, cutoff}
 			if len(keys) > 0 {
 				query += `
   AND NOT EXISTS (

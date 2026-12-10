@@ -1,19 +1,21 @@
 package config
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 )
 
 func getMigration(fromVersion int) (Migration, bool) {
-	m, ok := migrations[fromVersion]
-	return m, ok
+	return lookupMigration(fromVersion)
 }
 
 func resetMigrations() {
+	migrationMu.Lock()
 	migrations = make(map[int]Migration)
 	migrationContext = MigrationContext{}
+	migrationMu.Unlock()
 }
 
 // restoreRealMigrations re-registers the production LegacyMigration.
@@ -88,6 +90,27 @@ func TestMigrateToCurrent_AlreadyCurrent(t *testing.T) {
 	err := MigrateToCurrent(cfg)
 
 	assert.NoError(t, err)
+}
+
+func TestMigrateToCurrent_MigrationStepError(t *testing.T) {
+	resetMigrations()
+	defer restoreRealMigrations()
+
+	boom := errors.New("boom")
+	RegisterMigration(&mockMigration{
+		fromVersions: []int{0},
+		toVersion:    3,
+		description:  "failing migration",
+		migrateFn: func(*Config) error {
+			return boom
+		},
+	})
+
+	cfg := &Config{ConfigVersion: 0}
+	err := MigrateToCurrent(cfg)
+
+	assert.ErrorIs(t, err, boom)
+	assert.Contains(t, err.Error(), "migration failed")
 }
 
 type mockMigration struct {

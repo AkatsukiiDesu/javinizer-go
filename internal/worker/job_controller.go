@@ -22,7 +22,7 @@ import (
 // Construction: created in newBatchJob alongside the BatchJob. The controller
 // holds a back-reference to *BatchJob for state access (lifecycle, results, cfg,
 // deps). Callers that need phase execution should use the PhaseController
-// interface obtained via BatchJob.Controller() or buildAdapters.
+// interface obtained via BatchJob.Controller() or BatchJobInterface.
 type jobController struct {
 	job *BatchJob
 }
@@ -145,8 +145,14 @@ func (c *jobController) StartScrape(ctx context.Context, files []string, cfg Scr
 // Returns an error if the job cannot start (e.g., missing workflow dependency).
 // Per DEEP-6: reads WF and BatchCfg from job.deps directly — no per-call overrides.
 func (c *jobController) StartApply(ctx context.Context, cfg ApplyPhaseConfig) error {
-	wf := c.resolveWF()
+	wf := cfg.Workflow
+	if wf == nil {
+		wf = c.resolveWF()
+	}
 	batchCfg := c.resolveBatchCfg()
+	if cfg.BatchCfg != nil {
+		batchCfg = *cfg.BatchCfg
+	}
 
 	if wf == nil {
 		return fmt.Errorf("job %s: cannot start apply — workflow not configured (provide JobConfig.WF at creation or call SetWorkflow)", c.job.ID.String())
@@ -156,28 +162,22 @@ func (c *jobController) StartApply(ctx context.Context, cfg ApplyPhaseConfig) er
 	persistFn := c.job.deps.PersistFn
 	c.job.mu.RUnlock()
 
-	// codex r46 P2: atomic launch claim. markStarted CAS-claims the lifecycle
-	// BEFORE any phase admission — a duplicate or cancelled queued launch
-	// never gets the chance to register a pendingPhase behind the running
-	// winner (which would stall every shared admission for its whole run).
 	if c.job.admission.IsGone() {
-		return ErrJobGone // gone check first (documented admit-before-state order)
+		return ErrJobGone
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	// codex P1-G: the admission winner installs the CancelFunc below — a
-	// queued start never supplants the running phase's cancel handle.
-	pd, applyGeneration, err := c.markStarted(models.JobStatusCompleted, JobPhaseApply, cancel, cfg.ExpectedApplyGeneration)
+	claim, err := c.markStartedWithFences(models.JobStatusCompleted, JobPhaseApply, cancel, cfg.ExpectedApplyGeneration, cfg.ExpectedProfileID)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			cancel()
 			return nil
 		}
 		cancel()
-		return err // CAS loser: duplicate launch rejected up-front
+		return err
 	}
+	pd := claim.phaseDone
+	applyGeneration := claim.applyGeneration
 	cfg.OrganizeOptions.VideoCollisionGeneration = applyGeneration - 1
-	// Roll back only this claim. A pre-claim snapshot can already be stale,
-	// and another lifecycle must never inherit this failed launch's rollback.
 	rollbackApplyGeneration := func() {
 		c.job.lifecycle.mu.Lock()
 		if c.job.lifecycle.phaseDone == pd && c.job.lifecycle.applyGeneration == applyGeneration {
@@ -190,9 +190,6 @@ func (c *jobController) StartApply(ctx context.Context, cfg ApplyPhaseConfig) er
 		rollbackApplyGeneration()
 		cancel()
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			// claimed-but-never-launched: the legacy-observable Cancelled
-			// terminal with NO Running work — marker cleared FIRST so the
-			// persisted row is edit-admissible again (codex r36/r37/r45).
 			c.job.lifecycle.Cancel()
 			c.job.lifecycle.SetCurrentPhase("")
 			close(pd)
@@ -203,21 +200,50 @@ func (c *jobController) StartApply(ctx context.Context, cfg ApplyPhaseConfig) er
 			}
 			return nil
 		}
-		// ErrJobGone mid-wait: the delete path owns the row — close the join
-		// channel so Wait() doesn't hang; no envelope write (row going away).
 		c.job.lifecycle.MarkFailed()
 		close(pd)
 		return err
 	}
 	release := entry.Downgrade()
-	// Commit apply-phase config values ONLY after markStarted succeeds, so a
-	// losing concurrent StartApply cannot clobber the winner's values. Both
-	// calls previously wrote cfg before racing on markStarted; the loser then
-	// returned an error but left its destination/operationMode/update/tempDir
-	// in c.job.cfg for the winner to read. Now only the winner writes, under
-	// c.job.mu, so GetStatus()/buildApplyInputs read committed apply config.
-	// Fields are unexported so external callers cannot mutate them.
+	if cfg.ExpectedProfileID != nil {
+		c.job.lifecycle.mu.Lock()
+		c.job.mu.RLock()
+		actualProfileID := c.job.cfg.profileID
+		c.job.mu.RUnlock()
+		if actualProfileID != *cfg.ExpectedProfileID {
+			if c.job.lifecycle.applyGeneration == applyGeneration {
+				c.job.lifecycle.applyGeneration = applyGeneration - 1
+			}
+			wasCancelled := c.job.lifecycle.cancelled || c.job.lifecycle.Status == models.JobStatusCancelled
+			c.job.lifecycle.currentPhase = ""
+			c.job.lifecycle.CancelFunc = nil
+			if !wasCancelled {
+				c.job.lifecycle.closeDoneIfOpen()
+				c.job.lifecycle.Status = models.JobStatusCompleted
+				c.job.lifecycle.CompletedAt = claim.prevCompletedAt
+				c.job.lifecycle.done = claim.prevDone
+				c.job.lifecycle.phaseDone = claim.prevPhaseDone
+			}
+			c.job.lifecycle.mu.Unlock()
+			release()
+			cancel()
+			close(pd)
+			if wasCancelled && persistFn != nil {
+				if perr := persistFn(); perr != nil {
+					logging.Warnf("job %s: aborted-apply cancel persist failed: %v", c.job.ID.String(), perr)
+				}
+			}
+			return fmt.Errorf("%w: expected %q but got %q", ErrApplyProfileMismatch, *cfg.ExpectedProfileID, actualProfileID)
+		}
+		c.job.lifecycle.mu.Unlock()
+	}
 	c.job.mu.Lock()
+	if cfg.Workflow != nil {
+		c.job.deps.WF = cfg.Workflow
+	}
+	if cfg.BatchCfg != nil {
+		c.job.deps.BatchCfg = *cfg.BatchCfg
+	}
 	if cfg.Destination != "" {
 		c.job.cfg.destination = cfg.Destination
 	}
@@ -272,6 +298,7 @@ func (c *jobController) StartApply(ctx context.Context, cfg ApplyPhaseConfig) er
 		}()
 		defer cancel()
 		inputs := c.buildApplyInputs(wf, batchCfg, cfg, persistFn)
+		inputs.ApplyGeneration = applyGeneration
 		c.job.applyPhase.Run(ctx, inputs, cfg)
 	}()
 
@@ -352,24 +379,60 @@ func (c *jobController) Wait() error {
 // SAME critical section — a cancellation racing claim→bind previously marked
 // the job Cancelled while leaving this launch's ctx unbound, so BeginPhase
 // would start work after cancellation.
+type startClaim struct {
+	phaseDone       chan struct{}
+	applyGeneration uint64
+	prevCompletedAt *time.Time
+	prevDone        chan struct{}
+	prevPhaseDone   chan struct{}
+}
+
 func (c *jobController) markStarted(expectedFrom models.JobStatus, phase JobPhase, cancelFunc context.CancelFunc, expectedApplyGeneration ...*uint64) (chan struct{}, uint64, error) {
+	var gen *uint64
+	if len(expectedApplyGeneration) > 0 {
+		gen = expectedApplyGeneration[0]
+	}
+	claim, err := c.markStartedWithFences(expectedFrom, phase, cancelFunc, gen, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	return claim.phaseDone, claim.applyGeneration, nil
+}
+
+func (c *jobController) markStartedWithFences(
+	expectedFrom models.JobStatus,
+	phase JobPhase,
+	cancelFunc context.CancelFunc,
+	expectedApplyGeneration *uint64,
+	expectedProfileID *string,
+) (startClaim, error) {
 	c.job.lifecycle.mu.Lock()
-	// Compare under the same lock as the winning launch claim. A handler's
-	// earlier snapshot cannot fence a competing apply that finishes meanwhile.
-	if len(expectedApplyGeneration) > 0 && expectedApplyGeneration[0] != nil && *expectedApplyGeneration[0] != c.job.lifecycle.applyGeneration {
+	if expectedApplyGeneration != nil && *expectedApplyGeneration != c.job.lifecycle.applyGeneration {
 		actual := c.job.lifecycle.applyGeneration
 		c.job.lifecycle.mu.Unlock()
-		return nil, 0, fmt.Errorf("%w: expected %d but got %d", ErrApplyGenerationMismatch, *expectedApplyGeneration[0], actual)
+		return startClaim{}, fmt.Errorf("%w: expected %d but got %d", ErrApplyGenerationMismatch, *expectedApplyGeneration, actual)
+	}
+	if expectedProfileID != nil {
+		c.job.mu.RLock()
+		actualProfileID := c.job.cfg.profileID
+		c.job.mu.RUnlock()
+		if *expectedProfileID != actualProfileID {
+			c.job.lifecycle.mu.Unlock()
+			return startClaim{}, fmt.Errorf("%w: expected %q but got %q", ErrApplyProfileMismatch, *expectedProfileID, actualProfileID)
+		}
 	}
 	if c.job.lifecycle.Status != expectedFrom {
 		actual := c.job.lifecycle.Status
 		c.job.lifecycle.mu.Unlock()
-		return nil, 0, fmt.Errorf("job %s: cannot start — expected status %s but got %s", c.job.ID.String(), expectedFrom, actual)
+		return startClaim{}, fmt.Errorf("job %s: cannot start — expected status %s but got %s", c.job.ID.String(), expectedFrom, actual)
 	}
 	if c.job.lifecycle.cancelled {
 		c.job.lifecycle.mu.Unlock()
-		return nil, 0, context.Canceled // a cancel landed before the claim
+		return startClaim{}, context.Canceled
 	}
+	prevCompletedAt := c.job.lifecycle.CompletedAt
+	prevDone := c.job.lifecycle.done
+	prevPhaseDone := c.job.lifecycle.phaseDone
 	c.job.lifecycle.CancelFunc = cancelFunc
 	c.job.lifecycle.Status = models.JobStatusRunning
 	c.job.lifecycle.currentPhase = string(phase)
@@ -380,15 +443,20 @@ func (c *jobController) markStarted(expectedFrom models.JobStatus, phase JobPhas
 	c.job.lifecycle.OrganizedAt = nil
 	c.job.lifecycle.done = make(chan struct{})
 	c.job.lifecycle.phaseDone = make(chan struct{})
-	pd := c.job.lifecycle.phaseDone
-	applyGeneration := c.job.lifecycle.applyGeneration
+	claim := startClaim{
+		phaseDone:       c.job.lifecycle.phaseDone,
+		applyGeneration: c.job.lifecycle.applyGeneration,
+		prevCompletedAt: prevCompletedAt,
+		prevDone:        prevDone,
+		prevPhaseDone:   prevPhaseDone,
+	}
 	c.job.lifecycle.mu.Unlock()
 
 	c.job.mu.Lock()
 	c.job.StartedAt = time.Now()
 	c.job.mu.Unlock()
 
-	return pd, applyGeneration, nil
+	return claim, nil
 }
 
 // setDepsFromConfig applies JobConfig fields to the job's deps.
@@ -408,7 +476,7 @@ func (c *jobController) setDepsFromConfig(cfg *JobConfig) {
 	if cfg.Matcher != nil {
 		c.job.deps.Matcher = cfg.Matcher
 	}
-	if cfg.BatchCfg.MaxWorkers > 0 || cfg.BatchCfg.WorkerTimeout > 0 || cfg.BatchCfg.RequestTimeout > 0 || len(cfg.BatchCfg.ScraperPriority) > 0 {
+	if cfg.BatchCfg.MaxWorkers > 0 || cfg.BatchCfg.WorkerTimeout > 0 || len(cfg.BatchCfg.ScraperPriority) > 0 {
 		c.job.deps.BatchCfg = cfg.BatchCfg
 	}
 	if cfg.BatchFileOpRepo != nil {
@@ -463,7 +531,7 @@ func (c *jobController) buildScrapeInputs(wf workflow.WorkflowInterface, batchCf
 
 	inputs := scrapePhaseInputs{
 		JobID:               c.job.ID,
-		Concurrency:         newConcurrencyConfig(batchCfg.MaxWorkers, batchCfg.WorkerTimeout, batchCfg.RequestTimeout, defaultMaxWorkers, defaultWorkerTimeout),
+		Concurrency:         newConcurrencyConfig(batchCfg.MaxWorkers, batchCfg.WorkerTimeout, defaultMaxWorkers, defaultWorkerTimeout),
 		WF:                  wf,
 		PosterGen:           pg,
 		KeepBroadcasterOpen: keepOpen,
@@ -494,6 +562,7 @@ func (c *jobController) buildApplyInputs(wf workflow.WorkflowInterface, batchCfg
 	upd := c.job.cfg.update
 	opMode := string(c.job.cfg.operationMode)
 	histRepo := c.job.deps.HistoryRepo
+	emitter := c.job.deps.Emitter
 	movieRepo := c.job.deps.MovieRepo
 	publicationFence := c.job.deps.PublicationFence
 	c.job.mu.RUnlock()
@@ -507,7 +576,7 @@ func (c *jobController) buildApplyInputs(wf workflow.WorkflowInterface, batchCfg
 		JobID:                    c.job.ID,
 		EditLockFn:               func(movieIDs ...string) func() { return c.job.posterEditor.lockRegistry().AcquireMany(movieIDs) },
 		PromoteWitnessFn:         c.job.posterEditor.hasUnresolvedPromoteWitness,
-		Concurrency:              newConcurrencyConfig(batchCfg.MaxWorkers, batchCfg.WorkerTimeout, batchCfg.RequestTimeout, 1, defaultWorkerTimeout),
+		Concurrency:              newConcurrencyConfig(batchCfg.MaxWorkers, batchCfg.WorkerTimeout, 1, defaultWorkerTimeout),
 		NFOEnabled:               batchCfg.NFOEnabled,
 		PosterDisabled:           batchCfg.PosterDisabled,
 		WF:                       wf,
@@ -517,6 +586,7 @@ func (c *jobController) buildApplyInputs(wf workflow.WorkflowInterface, batchCfg
 		Destination:              cfg.Destination,
 		Update:                   upd,
 		HistoryRepo:              histRepo,
+		Emitter:                  emitter,
 		MovieRepo:                movieRepo,
 		PublicationFence:         publicationFence,
 		CollisionRepo:            c.job.deps.CollisionRepo,
@@ -536,28 +606,27 @@ func (c *jobController) buildRescrapeInputs(wf workflow.WorkflowInterface, batch
 	pg := c.job.deps.PosterGen
 	pfn := c.job.deps.PersistFn
 	tempDir := c.job.cfg.tempDir
+	movieRepo := c.job.deps.MovieRepo
 	histRepo := c.job.deps.HistoryRepo
 	c.job.mu.RUnlock()
 
 	return rescrapePhaseInputs{
 		JobID:       c.job.ID,
-		Concurrency: newConcurrencyConfig(batchCfg.MaxWorkers, batchCfg.WorkerTimeout, batchCfg.RequestTimeout, defaultMaxWorkers, defaultWorkerTimeout),
+		Concurrency: newConcurrencyConfig(batchCfg.MaxWorkers, batchCfg.WorkerTimeout, defaultMaxWorkers, defaultWorkerTimeout),
 		WF:          wf,
 		PosterGen:   pg,
+		MovieRepo:   movieRepo,
 		HistoryRepo: histRepo,
-		// Commit leg wraps through the family lock (codex r20): the scrape's network section stays unlocked; CommitResult serializes with concurrent family edits on the process-wide registry.
 		ResultMap: &familyKeyedResultMap{
-			ResultMapAccessor: c.job.results,
-			updater:           c.job.results,
-			registry:          c.job.posterEditor.lockRegistry(),
-			fs:                c.job.fs,
-			tempDir:           c.job.cfg.tempDir,
-			jobID:             c.job.ID.String(),
+			Store:    c.job.results,
+			registry: c.job.posterEditor.lockRegistry(),
+			fs:       c.job.fs,
+			tempDir:  c.job.cfg.tempDir,
+			jobID:    c.job.ID.String(),
 		},
 		EditLockFn:  func(ids ...string) func() { return c.job.posterEditor.lockRegistry().AcquireMany(ids) },
 		Lifecycle:   c.job.lifecycle,
 		persister:   persistFunc(pfn),
-		Finder:      c.job.results,
 		Fs:          c.job.fs,
 		TempDir:     tempDir,
 		FsCaseCache: c.job.fsCaseCache,
@@ -660,6 +729,45 @@ func (c *jobController) SetOperationModeOverride(mode operationmode.OperationMod
 	c.job.mu.Lock()
 	c.job.cfg.operationMode = mode
 	c.job.mu.Unlock()
+	return nil
+}
+
+func (c *jobController) SetProfileID(profileID string) error {
+	release, err := c.job.admission.AdmitShared()
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	c.job.profileMu.Lock()
+	defer c.job.profileMu.Unlock()
+
+	c.job.lifecycle.mu.Lock()
+	switch c.job.lifecycle.Status {
+	case models.JobStatusRunning, models.JobStatusOrganized, models.JobStatusReverted:
+		status := c.job.lifecycle.Status
+		c.job.lifecycle.mu.Unlock()
+		return fmt.Errorf("%w: job %s is %s", ErrProfileUpdateNotAllowed, c.job.ID.String(), status)
+	}
+	if c.job.lifecycle.deleted {
+		c.job.lifecycle.mu.Unlock()
+		return fmt.Errorf("%w: %s", ErrJobGone, c.job.ID.String())
+	}
+	c.job.mu.Lock()
+	prevProfileID := c.job.cfg.profileID
+	c.job.cfg.profileID = profileID
+	persistFn := c.job.deps.PersistFn
+	c.job.mu.Unlock()
+	c.job.lifecycle.mu.Unlock()
+
+	if persistFn != nil {
+		if err := persistFn(); err != nil {
+			c.job.mu.Lock()
+			c.job.cfg.profileID = prevProfileID
+			c.job.mu.Unlock()
+			return fmt.Errorf("persist profile_id for job %s: %w", c.job.ID.String(), err)
+		}
+	}
 	return nil
 }
 

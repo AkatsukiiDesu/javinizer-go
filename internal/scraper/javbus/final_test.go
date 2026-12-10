@@ -99,7 +99,7 @@ func TestExtractActressesFinal_JapaneseName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to parse HTML: %v", err)
 	}
-	actresses := extractActresses(doc)
+	actresses := extractActresses(doc, "")
 	if len(actresses) != 1 {
 		t.Fatalf("expected 1 actress, got %d", len(actresses))
 	}
@@ -116,7 +116,7 @@ func TestExtractActressesFinal_WesternName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to parse HTML: %v", err)
 	}
-	actresses := extractActresses(doc)
+	actresses := extractActresses(doc, "")
 	if len(actresses) != 1 {
 		t.Fatalf("expected 1 actress, got %d", len(actresses))
 	}
@@ -134,7 +134,7 @@ func TestExtractActressesFinal_InvalidNames(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to parse HTML: %v", err)
 	}
-	actresses := extractActresses(doc)
+	actresses := extractActresses(doc, "")
 	if len(actresses) != 0 {
 		t.Errorf("expected 0 actresses (invalid names), got %d", len(actresses))
 	}
@@ -271,25 +271,6 @@ func TestNormalizeLanguageFinal(t *testing.T) {
 		got := normalizeLanguage(tt.input)
 		if got != tt.want {
 			t.Errorf("normalizeLanguage(%q) = %q, want %q", tt.input, got, tt.want)
-		}
-	}
-}
-
-func TestIdsMatchFinal(t *testing.T) {
-	tests := []struct {
-		candidate string
-		target    string
-		want      bool
-	}{
-		{"ABC-123", "abc123", true},
-		{"abc123", "abc123", true},
-		{"", "abc123", false},
-		{"XYZ-999", "abc123", false},
-	}
-	for _, tt := range tests {
-		got := idsMatch(tt.candidate, tt.target)
-		if got != tt.want {
-			t.Errorf("idsMatch(%q, %q) = %v, want %v", tt.candidate, tt.target, got, tt.want)
 		}
 	}
 }

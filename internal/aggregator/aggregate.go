@@ -246,12 +246,8 @@ func (a *Aggregator) assignGenres(movie *models.Movie, resultsBySource map[strin
 	priority := priorityFunc("Genre")
 	genreNames, genreSource := a.getGenresByPriorityWithSource(resultsBySource, priority)
 	movie.Genres = make([]models.Genre, 0, len(genreNames))
+	seen := make(map[string]struct{}, len(genreNames))
 	for _, name := range genreNames {
-		// Apply configured word replacements to each genre token before genre
-		// replacement + ignore-check. The old genre loop (deleted genre.go)
-		// did `name = a.applyWordReplacement(name)` first; the rewrite dropped
-		// it and wordProcessor.applyToMovie does not touch movie.Genres, so
-		// user word maps no longer normalized genre tokens.
 		replacedName := name
 		if a.wordProcessor != nil {
 			replacedName = a.wordProcessor.Apply(replacedName)
@@ -259,13 +255,18 @@ func (a *Aggregator) assignGenres(movie *models.Movie, resultsBySource map[strin
 		if a.genreProcessor != nil {
 			replacedName = a.genreProcessor.applyReplacement(replacedName)
 		}
-		ignored := false
-		if a.genreProcessor != nil {
-			ignored = a.genreProcessor.isIgnored(replacedName)
-		}
-		if ignored {
+		replacedName = strings.TrimSpace(replacedName)
+		if replacedName == "" {
 			continue
 		}
+		if a.genreProcessor != nil && a.genreProcessor.isIgnored(replacedName) {
+			continue
+		}
+		dedupKey := strings.ToLower(replacedName)
+		if _, exists := seen[dedupKey]; exists {
+			continue
+		}
+		seen[dedupKey] = struct{}{}
 		movie.Genres = append(movie.Genres, models.Genre{Name: replacedName})
 	}
 	if genreSource != "" {
@@ -279,20 +280,27 @@ func (a *Aggregator) assignScreenshots(movie *models.Movie, resultsBySource map[
 	movie.Screenshots = a.getScreenshotsByPriorityWithSource(resultsBySource, priority, fieldSources)
 }
 
-// assignSourceMetadata sets SourceName and SourceURL from the first available result.
+// assignSourceMetadata sets SourceName and SourceURL from the first available
+// result in title priority. Results without a title are skipped while a titled
+// one exists: image-only sources (xcity, avchannel) return artwork only and
+// are never where the movie's metadata came from.
 func (a *Aggregator) assignSourceMetadata(movie *models.Movie, resultsBySource map[string]*models.ScraperResult, results []*models.ScraperResult, priorityFunc func(string) []string) {
-	sourcePriority := priorityFunc("Title")
-	for _, source := range sourcePriority {
+	candidates := make([]*models.ScraperResult, 0, len(results))
+	for _, source := range priorityFunc("Title") {
 		if result, exists := resultsBySource[source]; exists {
-			movie.SourceName = result.Source
-			movie.SourceURL = result.SourceURL
-			return
+			candidates = append(candidates, result)
 		}
 	}
-	if len(results) > 0 {
-		movie.SourceName = results[0].Source
-		movie.SourceURL = results[0].SourceURL
+	candidates = append(candidates, results...) // non-empty: checked by aggregateWithPriority
+	chosen := candidates[0]
+	for _, result := range candidates {
+		if result.Title != "" {
+			chosen = result
+			break
+		}
 	}
+	movie.SourceName = chosen.Source
+	movie.SourceURL = chosen.SourceURL
 }
 
 func (a *Aggregator) getRatingByPriorityWithSource(
@@ -302,7 +310,11 @@ func (a *Aggregator) getRatingByPriorityWithSource(
 	var skipped []string
 	for _, source := range priority {
 		if result, exists := results[source]; exists {
-			if result.Rating != nil && (result.Rating.Score > 0 || result.Rating.Votes > 0) {
+			// A rating is a score. Votes alone (dmm, libredmm and mgstage can
+			// report a count with no average) must not stop the scan before a
+			// source that has a score, and are never paired with another
+			// source's score.
+			if result.Rating != nil && result.Rating.Score > 0 {
 				score := result.Rating.Score
 				// Skip corrupt/out-of-range scores and keep scanning for the
 				// first *valid* priority source. The old getRatingByPriority
@@ -310,7 +322,7 @@ func (a *Aggregator) getRatingByPriorityWithSource(
 				// without this, a scraper returning a 0–100 percentage or
 				// garbage is persisted into movie/DB/NFO instead of being
 				// defensively discarded and replaced by the next source.
-				if score > 0 && (score < ratingMinValid || score > ratingMaxValid) {
+				if score < ratingMinValid || score > ratingMaxValid {
 					skipped = append(skipped, fmt.Sprintf("%s(%.2f)", source, score))
 					continue
 				}
@@ -370,7 +382,7 @@ func resolveNameKey(japaneseName, firstName, lastName string) string {
 // ConvertAlias), this keying path is gated only by ActressDatabase.Enabled:
 // removing duplicates is always correct. Falls back to resolveNameKey when
 // the resolver is absent, disabled, or has no alias for the name.
-func resolveCanonicalNameKey(resolver aliasResolverInterface, japaneseName, firstName, lastName string) string {
+func resolveCanonicalNameKey(resolver *aliasResolver, japaneseName, firstName, lastName string) string {
 	if resolver != nil {
 		if canonical := resolver.CanonicalName(japaneseName, firstName, lastName); canonical != "" {
 			if k := models.NormalizeActressNameKey(canonical); k != "" {

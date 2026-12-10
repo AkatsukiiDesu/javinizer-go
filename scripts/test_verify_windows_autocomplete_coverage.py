@@ -52,7 +52,11 @@ class AdmissionTests(unittest.TestCase):
                 "declared_base_sha": "d" * 40, "raw_parents": ["d" * 40, source]}
         log = "\n".join(map(json.dumps, self.events))
         self.assertEqual(source, verify(self.profile, log, meta, self.head, "pull_request", source, "d" * 40)["declared_head_sha"])
+        advanced_base = {**meta, "raw_parents": ["f" * 40, source]}
+        self.assertEqual(source, verify(self.profile, log, advanced_base, self.head, "pull_request", source, "d" * 40)["declared_head_sha"])
         for bad in [{**meta, "raw_parents": [source, "d" * 40]},
+                    {**meta, "raw_parents": [source, source]},
+                    {**meta, "raw_parents": [source]},
                     {**meta, "declared_head_sha": self.head},
                     {**meta, "event_name": "push"},
                     {**meta, "declared_base_sha": "e" * 40}]:
@@ -77,14 +81,14 @@ class AdmissionTests(unittest.TestCase):
     def test_umask_contract_and_mixed_evidence(self):
         package = "github.com/javinizer/javinizer-go/cmd/javinizer"
         root = "TestInitConfig_UmaskValid"
-        profile = "mode: atomic\n" + package + "/root.go:231.5,231.83 1 1\n"
+        profile = "mode: atomic\n" + package + "/root.go:247.5,247.83 1 1\n"
         events = [{"Action": "pass", "Package": package, "Test": root},
                   {"Action": "pass", "Package": package}]
         metadata = {**self.metadata, "contract": "umask"}
         def check(p=profile, es=None, meta=None, contract="umask"):
             return verify(p, "\n".join(map(json.dumps, events if es is None else es)),
                           metadata if meta is None else meta, self.head, "push", self.head, "", contract)
-        self.assertEqual([231], check()["covered_lines"])
+        self.assertEqual([247], check()["covered_lines"])
         for index in range(2):
             with self.subTest(missing=index), self.assertRaises(ValueError):
                 check(es=events[:index] + events[index + 1:])

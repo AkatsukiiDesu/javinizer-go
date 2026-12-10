@@ -243,11 +243,14 @@ type OrganizeCmd struct {
 	DuplicateTracker *DuplicateTracker
 }
 
-// OrganizerInterface is the single-method seam for file organization.
-// Per Phase 48: Plan/ValidatePlan/Execute are internal implementation details
-// of the Organize method — callers invoke one method instead of a fixed sequence.
+// OrganizerInterface defines the file organization and planning contract used by workflows.
 type OrganizerInterface interface {
 	Organize(ctx context.Context, cmd OrganizeCmd) (*OrganizeResult, error)
+	PlanOrganize(ctx context.Context, cmd OrganizeCmd) (*OrganizePlan, error)
+	PlanSourceExists(plan *OrganizePlan) bool
+	ExecuteOrganizePlan(plan *OrganizePlan, moveFiles bool, linkMode LinkMode) (*OrganizeResult, error)
+	PlanSubtitleMoves(plan *OrganizePlan) []models.SubtitleMove
+	SubtitleSourcePaths(match models.FileMatchInfo) []string
 }
 
 var _ OrganizerInterface = (*Organizer)(nil)
@@ -302,7 +305,7 @@ type OrganizeResult struct {
 	InstalledIdentity *fsutil.BoundInstallIdentity
 	// Warnings carries non-fatal per-file advisories an authorized run must
 	// not silently drop (#224 phase E): authorized intra-batch duplicates land
-	// here so the worker history rows and the API eventlog can persist them.
+	// here.
 	Warnings []string
 	// DuplicateSkipped is true when an authorized intra-batch duplicate was
 	// demoted to a warning and execution skipped (codex P1, PR #241): nothing
@@ -1257,7 +1260,8 @@ func (o *Organizer) Organize(ctx context.Context, cmd OrganizeCmd) (*OrganizeRes
 		}, nil
 	}
 
-	strategyResult, err := o.executionStrategy(plan).Execute(plan)
+	strategy := o.executionStrategy(plan)
+	strategyResult, err := strategy.Execute(plan)
 	if err != nil {
 		if fsutil.PublishCompleted(err) {
 			// codex P1 (PR #241): PARTIAL publish — the cross-device move's
@@ -1314,13 +1318,13 @@ func (o *Organizer) Organize(ctx context.Context, cmd OrganizeCmd) (*OrganizeRes
 	// duplicate verdict instead of blocking behind this owner's subtitle work.
 	cmd.DuplicateTracker.settle(plan)
 
-	// Subtitle handling is centralized here — applies to both move and copy/link paths.
-	// Authorization never reaches subtitle destinations: both entry points
-	// install strictly skip-on-exists through the no-replace composites.
-	if cmd.MoveFiles && o.config.MoveSubtitles {
-		o.handleSubtitles(plan, strategyResult, subtitleMoveInstall)
-	} else if !cmd.MoveFiles && o.config.MoveSubtitles {
-		o.handleSubtitles(plan, strategyResult, subtitleCopyInstall)
+	if o.config.MoveSubtitles {
+		install := subtitleMoveInstall
+		_, isOrganize := strategy.(*organizeStrategy)
+		if !cmd.MoveFiles && (isOrganize || cmd.StagingFinalDir != "") {
+			install = subtitleCopyInstall
+		}
+		o.handleSubtitles(plan, strategyResult, install)
 	}
 
 	return strategyResult, nil

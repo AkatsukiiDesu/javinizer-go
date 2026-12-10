@@ -53,7 +53,7 @@ describe('independent v2 ordering and lifetime',()=>{
   for(const i of [a,b,c]){
    requests[i].resolve(status({last_error:`ordered failure ${i}`,last_error_kind:'reload',enabled:i!==2}));await settle();
    if(i===2)latest=true;
-   if(latest){expect(screen.getByText('[reload] ordered failure 2')).toBeTruthy();expect(screen.getByRole('switch').getAttribute('aria-checked')).toBe('false');}
+   if(latest){expect(screen.getByText('[reload] ordered failure 2')).toBeTruthy();expect(screen.getByRole('switch', { name: 'Use r18.dev Dump' }).getAttribute('aria-checked')).toBe('false');}
    else expect(screen.queryByRole('button',{name:/^Refresh$/})).toBeNull();
    expect(screen.queryByText('[reload] ordered failure 0')).toBeNull();expect(screen.queryByText('[reload] ordered failure 1')).toBeNull();
   }

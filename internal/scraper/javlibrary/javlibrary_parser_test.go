@@ -287,8 +287,8 @@ func TestHelpers(t *testing.T) {
 	if got := s.extractMovieURLFromHTML(
 		`<div class="video" id="vid_javliat76u"><a href="./javliat76u.html"><div class="id">ONED-025</div></a></div>`,
 		"IPX-999",
-	); got != "?v=javliat76u" {
-		t.Fatalf("extractMovieURLFromHTML no match returns first = %q", got)
+	); got != "" {
+		t.Fatalf("extractMovieURLFromHTML no match = %q", got)
 	}
 	if got := s.extractReleaseDate(`Release Date: 2026-02-18`); got == nil || !got.Equal(time.Date(2026, 2, 18, 0, 0, 0, 0, time.UTC)) {
 		t.Fatalf("extractReleaseDate fallback = %v", got)
@@ -350,19 +350,17 @@ func TestExtractSeries(t *testing.T) {
 	s := newScraper(&settings, &models.ProxyConfig{}, models.FlareSolverrConfig{})
 
 	html := `<div id="video_series"><a href="/series/test">Test Series Name</a></div>`
-	if got := s.extractSeries(html); got != "Test Series Name" {
+	if got := s.extractSeries(mustParseDoc(t, html)); got != "Test Series Name" {
 		t.Fatalf("extractSeries = %q", got)
 	}
 
-	// Fallback test
-	html = `<div>Series: <a href="/series/abc">ABC Series</a></div>`
-	if got := s.extractSeries(html); got != "ABC Series" {
-		t.Fatalf("extractSeries fallback = %q", got)
+	html = `<div id="video_series"></div><div id="video_cast"><a href="/star/1">Actress</a></div>`
+	if got := s.extractSeries(mustParseDoc(t, html)); got != "" {
+		t.Fatalf("extractSeries empty video_series = %q, want empty", got)
 	}
 
-	// Empty test
 	html = `<div>no series</div>`
-	if got := s.extractSeries(html); got != "" {
+	if got := s.extractSeries(mustParseDoc(t, html)); got != "" {
 		t.Fatalf("extractSeries empty = %q, want empty", got)
 	}
 }

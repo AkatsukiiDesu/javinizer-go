@@ -1,6 +1,7 @@
 <script lang="ts">
 	import * as m from '$lib/paraglide/messages';
 	import { formatNumber, formatDateTime } from '$lib/i18n/format';
+	import { formatBytes } from '$lib/utils';
 	import SettingsSection from '$lib/components/settings/SettingsSection.svelte';
 	import { apiClient as api } from '$lib/api/client';
 	import { websocketStore } from '$lib/stores/websocket';
@@ -294,10 +295,7 @@
 			const meta = (cfg as any).metadata || {};
 			meta.r18dev_dump = { ...(meta.r18dev_dump || {}), enabled: dumpEnabled };
 			(cfg as any).metadata = meta;
-			await api.request('/api/v1/config', {
-				method: 'PUT',
-				body: JSON.stringify(cfg),
-			});
+			await api.updateConfig(cfg);
 			await fetchStatus();
 		} catch (e) {
 			// Revert on error
@@ -316,22 +314,13 @@
 			const meta = (cfg as any).metadata || {};
 			meta.r18dev_dump = { ...(meta.r18dev_dump || {}), use_candidate_rows: useCandidateRows };
 			(cfg as any).metadata = meta;
-			await api.request('/api/v1/config', {
-				method: 'PUT',
-				body: JSON.stringify(cfg),
-			});
+			await api.updateConfig(cfg);
 		} catch (e) {
 			// Revert on error
 			useCandidateRows = !useCandidateRows;
 			onCandidateRowsChange?.(useCandidateRows);
 			downloadError = e instanceof Error ? e.message : m.settings_r18dev_update_config_failed();
 		}
-	}
-
-	function formatBytes(bytes: number): string {
-		if (bytes < 1024) return `${bytes} B`;
-		if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-		return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 	}
 
 	function progressPhase(): string {

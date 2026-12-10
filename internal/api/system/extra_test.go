@@ -222,6 +222,7 @@ func TestProxyProfileChoices(t *testing.T) {
 }
 
 func TestFetchOpenAICompatibleModels_ErrorPaths(t *testing.T) {
+	t.Setenv(proxyTrustedCIDRsEnv, "127.0.0.1/32")
 	t.Run("invalid base url", func(t *testing.T) {
 		_, err := fetchOpenAICompatibleModels(context.Background(), "http://[::1", "key")
 		require.Error(t, err)
@@ -904,13 +905,13 @@ func TestUpdateConfig_ProxyVerification(t *testing.T) {
 
 func TestScraperDisplayTitleAndOptions(t *testing.T) {
 	t.Run("returns fallback for unknown scraper", func(t *testing.T) {
-		title, options := scraperDisplayTitleAndOptions(nil, "nonexistent_scraper", nil, nil)
+		title, options := scraperDisplayTitleAndOptionsFromLister(nil, "nonexistent_scraper", nil, nil)
 		assert.Equal(t, "nonexistent_scraper", title)
 		assert.NotEmpty(t, options)
 	})
 
 	t.Run("returns registered options for known scraper", func(t *testing.T) {
-		title, options := scraperDisplayTitleAndOptions(nil, "r18dev", nil, nil)
+		title, options := scraperDisplayTitleAndOptionsFromLister(nil, "r18dev", nil, nil)
 		assert.NotEmpty(t, title)
 		assert.NotEmpty(t, options)
 	})

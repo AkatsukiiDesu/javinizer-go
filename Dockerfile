@@ -102,7 +102,8 @@ RUN apk add --no-cache \
     nss \
     freetype \
     harfbuzz \
-    ttf-freefont
+    ttf-freefont \
+    ffmpeg
 
 # Preserve image defaults for runtime UID/GID selection. The entrypoint still
 # prefers PUID/PGID, then falls back to USER_ID/GROUP_ID, and only uses these

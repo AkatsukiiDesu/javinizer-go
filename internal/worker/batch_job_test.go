@@ -414,7 +414,7 @@ func TestBuildRescrapeInputs(t *testing.T) {
 	// ResultMap is wrapped by familyKeyedResultMap (codex r20 commit-leg serialization) — unwrap.
 	wrapped, ok := inputs.ResultMap.(*familyKeyedResultMap)
 	require.True(t, ok, "rescrape ResultMap should route commits through the family key")
-	assert.Equal(t, job.results, wrapped.ResultMapAccessor)
+	assert.Equal(t, job.results, wrapped.Store)
 	assert.Equal(t, job.lifecycle, inputs.Lifecycle)
 }
 
@@ -808,12 +808,7 @@ func TestBatchJobInterface_ViaGetBatchJob(t *testing.T) {
 	status := retrieved.GetStatus()
 	assert.NotNil(t, status)
 
-	// Verify that GetJobForControl and GetJobForEdit still work
 	controlled, ok := store.GetJobForControl(jobID)
 	require.True(t, ok)
 	assert.Equal(t, jobID, controlled.GetID())
-
-	editable, ok := store.GetJobForEdit(jobID)
-	require.True(t, ok)
-	assert.Equal(t, jobID, editable.GetID())
 }

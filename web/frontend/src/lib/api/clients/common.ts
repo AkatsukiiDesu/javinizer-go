@@ -4,16 +4,13 @@ import type {
 	AuthCredentialsRequest,
 	AuthStatusResponse,
 	VersionStatusResponse,
+	DesktopUpgradeRequest,
+	DesktopUpgradeResponse,
 } from '../types';
 import { browser } from '$app/environment';
+import { isDesktopApp } from '$lib/utils/desktop';
 
 const sessionStorageKey = 'javinizer_session';
-
-function isDesktopApp(): boolean {
-	if (!browser) return false;
-	if (location.protocol === 'wails:') return true;
-	return location.hostname === 'wails.localhost';
-}
 
 function readStoredSession(): string | null {
 	if (!browser) return null;
@@ -148,19 +145,23 @@ export class BaseClient {
 		return null;
 	}
 
+	static appendSessionParam(url: string, sessionId = BaseClient.getSessionID()): string {
+		if (!sessionId) return url;
+		const sep = url.includes('?') ? '&' : '?';
+		return `${url}${sep}session=${encodeURIComponent(sessionId)}`;
+	}
+
 	constructor(baseURL: string) {
 		this.baseURL = baseURL;
 	}
 
-	public async request<T>(endpoint: string, options?: RequestOptions): Promise<T> {
+	protected async requestText(endpoint: string, options?: RequestOptions): Promise<string> {
 		const url = `${this.baseURL}${endpoint}`;
 		const fetchOptions = options ? { ...options } : {};
 		delete fetchOptions.timeoutMs;
 		const abortControl = createRequestAbortControl(options);
 
 		try {
-			// FormData bodies must NOT carry an explicit Content-Type: the
-			// browser sets multipart/form-data with the boundary it generated.
 			const isFormData = typeof FormData !== 'undefined' && fetchOptions.body instanceof FormData;
 			const response = await fetch(url, {
 				credentials: 'same-origin',
@@ -191,15 +192,19 @@ export class BaseClient {
 				);
 			}
 
-			const text = await response.text();
-			if (!text || !text.trim()) return undefined as T;
-			return JSON.parse(text) as T;
+			return await response.text();
 		} catch (error) {
 			if (abortControl.timedOut()) throw timeoutError();
 			throw error;
 		} finally {
 			abortControl.cleanup();
 		}
+	}
+
+	public async request<T>(endpoint: string, options?: RequestOptions): Promise<T> {
+		const text = await this.requestText(endpoint, options);
+		if (!text || !text.trim()) return undefined as T;
+		return JSON.parse(text) as T;
 	}
 }
 
@@ -284,13 +289,17 @@ export class SystemClient extends BaseClient {
 	withSessionParam(url: string): string {
 		if (!isDesktopApp()) return url;
 		if (!url.includes('/api/v1/')) return url;
-		const session = BaseClient.getSessionID();
-		if (!session) return url;
-		const sep = url.includes('?') ? '&' : '?';
-		return `${url}${sep}session=${encodeURIComponent(session)}`;
+		return BaseClient.appendSessionParam(url);
 	}
 
 	async getCurrentWorkingDirectory(): Promise<{ path: string }> {
 		return this.request<{ path: string }>('/api/v1/cwd');
+	}
+
+	async upgradeDesktop(request: DesktopUpgradeRequest): Promise<DesktopUpgradeResponse> {
+		return this.request<DesktopUpgradeResponse>('/api/v1/desktop/upgrade', {
+			method: 'POST',
+			body: JSON.stringify(request),
+		});
 	}
 }

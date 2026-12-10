@@ -29,6 +29,7 @@ type batchJobBaseResponse struct {
 	Update                bool
 	PersistError          string
 	ApplyPlan             *applyplan.Plan
+	ProfileID             string
 }
 
 // toBaseResponse extracts the fields shared between full and slim batch job
@@ -52,7 +53,15 @@ func toBaseResponse(job *worker.BatchJobStatus) batchJobBaseResponse {
 		Update:                job.Update,
 		PersistError:          job.PersistError,
 		ApplyPlan:             applyplan.Clone(job.ApplyPlan),
+		ProfileID:             job.ProfileID,
 	}
+}
+
+func cloneStringSlice(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	return append([]string(nil), values...)
 }
 
 // movieResultToResponse converts a MovieResult into a full API response with provenance.
@@ -73,6 +82,7 @@ func movieResultToResponse(mr *resultstore.MovieResult, prov *resultstore.Proven
 		VideoOutcome:           mr.VideoOutcome,
 		RecoveryWarning:        mr.RecoveryWarning,
 		ErrorCode:              mr.ErrorCode,
+		ErrorScrapers:          cloneStringSlice(mr.ErrorScrapers),
 		TranslationWarningCode: mr.TranslationWarningCode,
 		Movie:                  contracts.MovieViewFromModel(mr.Movie),
 		StartedAt:              contracts.FormatTime(mr.StartedAt),
@@ -109,6 +119,7 @@ func movieResultToSlimResponse(mr *resultstore.MovieResult, prov *resultstore.Pr
 		VideoOutcome:           mr.VideoOutcome,
 		RecoveryWarning:        mr.RecoveryWarning,
 		ErrorCode:              mr.ErrorCode,
+		ErrorScrapers:          cloneStringSlice(mr.ErrorScrapers),
 		TranslationWarningCode: mr.TranslationWarningCode,
 		StartedAt:              contracts.FormatTime(mr.StartedAt),
 		EndedAt:                contracts.FormatTimePtr(mr.EndedAt),
@@ -154,6 +165,7 @@ func buildBatchJobResponse(job *worker.BatchJobStatus) *contracts.BatchJobRespon
 		Update:                base.Update,
 		PersistError:          base.PersistError,
 		ApplyPlan:             applyplan.Clone(base.ApplyPlan),
+		ProfileID:             base.ProfileID,
 	}
 }
 
@@ -189,5 +201,6 @@ func buildBatchJobSlimResponse(job *worker.BatchJobStatus) *contracts.BatchJobRe
 		Update:                base.Update,
 		PersistError:          base.PersistError,
 		ApplyPlan:             applyplan.Clone(base.ApplyPlan),
+		ProfileID:             base.ProfileID,
 	}
 }

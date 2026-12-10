@@ -25,14 +25,12 @@ import (
 
 	"github.com/javinizer/javinizer-go/internal/aggregator"
 	"github.com/javinizer/javinizer-go/internal/database"
-	httpclientiface "github.com/javinizer/javinizer-go/internal/httpclient"
 	"github.com/javinizer/javinizer-go/internal/logging"
 	"github.com/javinizer/javinizer-go/internal/matcher"
 	"github.com/javinizer/javinizer-go/internal/models"
 	"github.com/javinizer/javinizer-go/internal/progress"
 	"github.com/javinizer/javinizer-go/internal/scrapeevidence"
 	"github.com/javinizer/javinizer-go/internal/translation"
-	"github.com/spf13/afero"
 )
 
 // ScrapeStatus represents the status of a scrape operation.
@@ -94,13 +92,14 @@ type ScrapeResult struct {
 	// Movie is the aggregated result from scraping.
 	// API handlers should use this field instead of calling conversion functions.
 	// Nil when Status != StatusSuccess.
-	Movie          *models.Movie `json:"movie,omitempty"`
-	ScraperResults []*models.ScraperResult
-	FieldSources   map[string]string
-	ActressSources map[string]string
-	Status         ScrapeStatus
-	Message        string
-	FailureKind    models.ScraperErrorKind
+	Movie           *models.Movie `json:"movie,omitempty"`
+	ScraperResults  []*models.ScraperResult
+	FieldSources    map[string]string
+	ActressSources  map[string]string
+	Status          ScrapeStatus
+	Message         string
+	FailureKind     models.ScraperErrorKind
+	FailureScrapers []string
 
 	// Cached indicates this result was served from the movie DB cache
 	// (tryCache) rather than a live scrape. Set so downstream consumers can
@@ -142,10 +141,8 @@ type Scraper struct {
 	aggregator  aggregator.AggregatorInterface
 	actressRepo database.ActressRepositoryInterface
 	movieRepo   database.MovieRepositoryInterface
-	httpClient  httpclientiface.HTTPClient
 	cfg         *Config
 	translator  Translator
-	fs          afero.Fs
 	breaker     *scraperCircuitBreaker
 }
 
@@ -212,28 +209,18 @@ func NewQueryOnly(registry ScraperInstanceResolver) *Scraper {
 	}
 }
 
-// New constructs a Scraper engine from its registry, aggregator, repositories, HTTP client, config, translator, and filesystem dependencies.
+// New constructs a Scraper engine from its registry, aggregator, repositories, config, and translator dependencies.
 func New(
 	registry ScraperInstanceResolver,
 	aggregator aggregator.AggregatorInterface,
 	actressRepo database.ActressRepositoryInterface,
 	movieRepo database.MovieRepositoryInterface,
-	httpClient httpclientiface.HTTPClient,
 	cfg *Config,
 	translator Translator,
-	fs afero.Fs,
 ) *Scraper {
-	if fs == nil {
-		fs = afero.NewOsFs()
-	}
 	if translator == nil {
 		translator = noOpTranslator{}
 	}
-	// Default a nil config to a zero-value Config. Several downstream paths
-	// (resolveScrapeInput, postProcessScraped) dereference cfg unconditionally,
-	// so a nil here would panic on RawInput resolution / translation gating.
-	// A zero-value Config is safe (all fields are zeroable) and matches the
-	// "nothing configured" behavior.
 	if cfg == nil {
 		cfg = &Config{}
 	}
@@ -242,18 +229,17 @@ func New(
 		aggregator:  aggregator,
 		actressRepo: actressRepo,
 		movieRepo:   movieRepo,
-		httpClient:  httpClient,
 		cfg:         cfg,
 		translator:  translator,
-		fs:          fs,
 		breaker:     newScraperCircuitBreaker(circuitBreakerThreshold),
 	}
 }
 
 // resolveScrapeInput resolves RawInput if provided, parsing URL/manual input
 // to extract MovieID and determine optimal scrapers. Returns the resolved
-// ScrapeCmd or an error if MovieID is empty after resolution.
-func resolveScrapeInput(ctx context.Context, cmd ScrapeCmd, registry ScraperInstanceResolver, cfg *Config) (ScrapeCmd, error) {
+// ScrapeCmd, whether the input was a scraper-recognised URL, or an error if
+// MovieID is empty after resolution.
+func resolveScrapeInput(ctx context.Context, cmd ScrapeCmd, registry ScraperInstanceResolver, cfg *Config) (ScrapeCmd, bool, error) {
 	// Prefer RawInput (batch/manual seam); fall back to URL-shaped MovieIDs so
 	// plain CLI calls like `scrape <url>` (which pass the URL as MovieID with
 	// no RawInput) get the same resolution: MovieID becomes the derived ID and
@@ -263,6 +249,7 @@ func resolveScrapeInput(ctx context.Context, cmd ScrapeCmd, registry ScraperInst
 		source = cmd.MovieID
 	}
 	source = strings.TrimSpace(source)
+	isURL := false
 	if source != "" {
 		parsed, parseErr := matcher.ParseInput(source, registry)
 		if parseErr != nil {
@@ -276,6 +263,7 @@ func resolveScrapeInput(ctx context.Context, cmd ScrapeCmd, registry ScraperInst
 			cmd.ParseWarning = fmt.Sprintf("input could not be parsed: %v", parseErr)
 		} else {
 			cmd.MovieID = parsed.ID
+			isURL = parsed.IsURL
 			// Keep the trimmed URL in RawInput so the direct-page URL seam
 			// (querySingle -> ScrapeURL) receives a clean URL even when the
 			// caller supplied surrounding whitespace.
@@ -291,10 +279,10 @@ func resolveScrapeInput(ctx context.Context, cmd ScrapeCmd, registry ScraperInst
 	}
 
 	if cmd.MovieID == "" {
-		return cmd, fmt.Errorf("scrape called with empty MovieID")
+		return cmd, false, fmt.Errorf("scrape called with empty MovieID")
 	}
 
-	return cmd, nil
+	return cmd, isURL, nil
 }
 
 // postProcessScraped enriches the aggregated movie with actress DB data,
@@ -371,7 +359,7 @@ func (s *Scraper) Scrape(ctx context.Context, cmd ScrapeCmd) (*ScrapeResult, err
 	progress.FromContext(ctx).Report(progress.ProgressStepScrape, 0, "Starting...")
 
 	// Phase 1: Resolve input
-	cmd, err := resolveScrapeInput(ctx, cmd, s.registry, s.cfg)
+	cmd, isURL, err := resolveScrapeInput(ctx, cmd, s.registry, s.cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -390,7 +378,9 @@ func (s *Scraper) Scrape(ctx context.Context, cmd ScrapeCmd) (*ScrapeResult, err
 		actressRepo = s.actressRepo
 	}
 
-	skipCache := cmd.ForceRefresh || len(cmd.SelectedScrapers) > 0
+	// A pasted URL names the page the user wants, typically to replace a bad
+	// earlier scrape, so the row cached under its extracted ID must not answer.
+	skipCache := cmd.ForceRefresh || len(cmd.SelectedScrapers) > 0 || isURL
 
 	if !skipCache {
 		result := s.tryCache(ctx, cmd, actressRepo, startTime)
@@ -404,12 +394,25 @@ func (s *Scraper) Scrape(ctx context.Context, cmd ScrapeCmd) (*ScrapeResult, err
 
 	// Phase 2: Query + aggregate
 	scraperNames := resolveScraperNames(cmd.SelectedScrapers, cmd.PriorityOverride, s.cfg)
-	resolvedID := s.resolveContentID(ctx, cmd.MovieID, scraperNames)
+	if candidates := s.registry.GetInstancesByPriorityForInput(scraperNames, cmd.MovieID); allImageOnly(candidates) {
+		return noMetadataSourceResult(cmd.MovieID, candidates, startTime), nil
+	}
+	queryCtx := ctx
+	if s.cfg.QueryTimeout > 0 {
+		var cancel context.CancelFunc
+		queryCtx, cancel = context.WithTimeout(ctx, s.cfg.QueryTimeout)
+		defer cancel()
+	}
+	resolvedID := s.resolveContentID(queryCtx, cmd.MovieID, scraperNames)
 	scrapers := s.registry.GetInstancesByPriorityForInput(scraperNames, resolvedID)
 
-	results, failures := s.queryAll(ctx, cmd.MovieID, resolvedID, cmd.RawInput, scrapers, startTime)
+	results, failures := s.queryWithFallback(queryCtx, cmd.MovieID, resolvedID, cmd.RawInput, scrapers, startTime)
 	if len(results) == 0 {
-		return failedResult(cmd.MovieID, buildNoResultsError(failures), classifyFailures(failures), startTime), nil
+		kind := classifyFailures(failures)
+		return failedResult(cmd.MovieID, buildNoResultsError(failures), kind, failingScrapersForKind(failures, kind), startTime), nil
+	}
+	if onlyImageResults(results, scrapers) {
+		return imageOnlyFailedResult(cmd.MovieID, failures, scrapers, startTime), nil
 	}
 
 	progress.FromContext(ctx).Report(progress.ProgressStepScrape, 0.7, "Aggregating metadata...")
@@ -447,13 +450,14 @@ func scrapeResultsContainActresses(results []*models.ScraperResult) bool {
 	return false
 }
 
-func failedResult(movieID string, message string, failureKind models.ScraperErrorKind, startTime time.Time) *ScrapeResult {
+func failedResult(movieID string, message string, failureKind models.ScraperErrorKind, failureScrapers []string, startTime time.Time) *ScrapeResult {
 	now := time.Now()
 	return &ScrapeResult{
-		Status:      StatusFailed,
-		Message:     message,
-		FailureKind: failureKind,
-		StartedAt:   startTime,
-		EndedAt:     now,
+		Status:          StatusFailed,
+		Message:         message,
+		FailureKind:     failureKind,
+		FailureScrapers: failureScrapers,
+		StartedAt:       startTime,
+		EndedAt:         now,
 	}
 }

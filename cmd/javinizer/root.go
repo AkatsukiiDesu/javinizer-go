@@ -2,10 +2,13 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
+
+	"github.com/spf13/cobra"
 
 	"github.com/javinizer/javinizer-go/cmd/javinizer/commands/actress"
 	"github.com/javinizer/javinizer-go/cmd/javinizer/commands/api"
@@ -17,6 +20,7 @@ import (
 	"github.com/javinizer/javinizer-go/cmd/javinizer/commands/info"
 	initcmd "github.com/javinizer/javinizer-go/cmd/javinizer/commands/init"
 	"github.com/javinizer/javinizer-go/cmd/javinizer/commands/logs"
+	profilecmd "github.com/javinizer/javinizer-go/cmd/javinizer/commands/profile"
 	"github.com/javinizer/javinizer-go/cmd/javinizer/commands/scrape"
 	"github.com/javinizer/javinizer-go/cmd/javinizer/commands/sort"
 	"github.com/javinizer/javinizer-go/cmd/javinizer/commands/tag"
@@ -26,14 +30,13 @@ import (
 	"github.com/javinizer/javinizer-go/cmd/javinizer/commands/upgrade"
 	versioncmd "github.com/javinizer/javinizer-go/cmd/javinizer/commands/version"
 	"github.com/javinizer/javinizer-go/cmd/javinizer/commands/word"
+	"github.com/javinizer/javinizer-go/internal/commandutil"
 	"github.com/javinizer/javinizer-go/internal/config"
 	_ "github.com/javinizer/javinizer-go/internal/config/migrations"
 	"github.com/javinizer/javinizer-go/internal/desktop"
-
 	"github.com/javinizer/javinizer-go/internal/logging"
 	"github.com/javinizer/javinizer-go/internal/models"
 	"github.com/javinizer/javinizer-go/internal/version"
-	"github.com/spf13/cobra"
 )
 
 var (
@@ -41,6 +44,7 @@ var (
 	verboseFlag       bool
 	originalLogOutput string
 	currentCmd        *cobra.Command
+	applyUmaskFn      = applyUmask
 )
 
 // rootCmd represents the base command
@@ -98,19 +102,16 @@ func init() {
 	rootCmd.PersistentPreRun = func(cmd *cobra.Command, args []string) {
 		if desktop.IsDesktopBuild() {
 			cleanupStaleWindowsOldExe()
-			// Only set up the portable env when the user did not pass a custom
-			// --config. With a custom config, the user owns their data layout;
-			// injecting JAVINIZER_DB/LOG_DIR here would have ApplyEnvironmentOverrides
-			// override that file's DB/log settings with the portable paths.
-			if cfgFile == "" || cfgFile == "configs/config.yaml" {
+			configFlagChanged := cmd.Flags().Changed("config")
+			envConfig := os.Getenv("JAVINIZER_CONFIG")
+			if !configFlagChanged && envConfig != "" && (cfgFile == "" || cfgFile == "configs/config.yaml") {
+				cfgFile = envConfig
+			} else if !configFlagChanged && (cfgFile == "" || cfgFile == "configs/config.yaml") {
 				if err := desktop.SetupPortableEnv(); err != nil {
 					_, _ = fmt.Fprintf(os.Stderr, "desktop: %v\n", err)
 				}
 				cfgFile = desktop.DefaultConfigPath()
 			}
-			// Write the resolved path back to the flag so subcommands that read
-			// cmd.Flags().GetString("config") (web, app, tui, …) see the portable
-			// path, not the default "configs/config.yaml".
 			_ = cmd.Flags().Set("config", cfgFile)
 		}
 		if shouldSkipConfigInit(cmd) {
@@ -132,6 +133,7 @@ func init() {
 		info.NewCommand(),
 		initcmd.NewCommand(),
 		logs.NewCommand(),
+		profilecmd.NewCommand(),
 		scrape.NewCommand(),
 		sort.NewCommand(),
 		token.NewCommand(),
@@ -192,6 +194,10 @@ func isTUICommand(cmd *cobra.Command) bool {
 	return false
 }
 
+func isConfigMigrateCommand(cmd *cobra.Command) bool {
+	return cmd != nil && cmd.Name() == "migrate" && cmd.Parent() != nil && cmd.Parent().Name() == "config"
+}
+
 // Execute runs the root command
 func Execute() error {
 	return rootCmd.Execute()
@@ -200,16 +206,27 @@ func Execute() error {
 // exitOnStartupError reports a failed CLI initialization stage before exiting.
 func exitOnStartupError(stage string, err error) {
 	if err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "Failed to %s: %v\n", stage, err)
-		os.Exit(1)
+		writeCrashLog(fmt.Sprintf("Failed to %s: %v", stage, err))
+		osExit(1)
 	}
 }
 
 // initConfig reads in config file and ENV variables
 func initConfig() {
-	// Check for JAVINIZER_CONFIG environment variable (Docker override)
-	if envConfig := os.Getenv("JAVINIZER_CONFIG"); envConfig != "" {
-		cfgFile = envConfig
+	cfgFile = commandutil.ResolveConfigFile(currentCmd, cfgFile)
+
+	if isConfigMigrateCommand(currentCmd) {
+		if _, err := os.Stat(cfgFile); os.IsNotExist(err) {
+			return
+		}
+		preCfg, err := config.LoadForMigration(cfgFile)
+		if err != nil {
+			exitOnStartupError("load config", err)
+			return
+		}
+		if preCfg.ConfigVersion < config.CurrentConfigVersion {
+			return
+		}
 	}
 
 	cfg, err := config.LoadOrCreate(cfgFile)
@@ -222,17 +239,15 @@ func initConfig() {
 	exitOnStartupError("apply environment overrides", err)
 
 	// Apply umask AFTER env overrides, BEFORE creating log files
+	umaskUnsupported := false
 	if cfg.System.Umask != "" {
 		umaskValue, err := strconv.ParseUint(cfg.System.Umask, 8, 32)
 		if err != nil {
 			_, _ = fmt.Fprintf(os.Stderr, "Invalid umask value '%s': %v\n", cfg.System.Umask, err)
+		} else if _, applied := applyUmaskFn(int(umaskValue)); applied {
+			config.StoreUmask(int(umaskValue))
 		} else {
-			_, applied := applyUmask(int(umaskValue))
-			if applied {
-				config.StoreUmask(int(umaskValue))
-			} else {
-				_, _ = fmt.Fprintf(os.Stderr, "Umask not supported on this platform\n")
-			}
+			umaskUnsupported = true
 		}
 	}
 
@@ -271,6 +286,7 @@ func initConfig() {
 	actualLogOutput := logCfg.Output
 
 	exitOnStartupError("initialize logger", logging.InitLogger(logCfg))
+	log.SetOutput(logging.ErrorOutputWriter())
 
 	// Log file output location (INFO level for visibility). Use the actual logger
 	// output (which for the TUI is the stripped/relocated file-only path) rather than
@@ -286,6 +302,9 @@ func initConfig() {
 	}
 
 	logging.Debugf("Loaded configuration from: %s", cfgFile)
+	if umaskUnsupported {
+		logging.Debug("Umask not supported on this platform")
+	}
 
 	// Log environment variable overrides
 	if os.Getenv("LOG_LEVEL") != "" {

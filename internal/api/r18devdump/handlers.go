@@ -33,22 +33,23 @@ const (
 // download/update operations. The dump download streams ~250MB over several
 // minutes, so only one may run at a time.
 type dumpHandler struct {
-	rt                  *core.APIRuntime
-	mu                  sync.Mutex
-	dumpMu              sync.RWMutex
-	running             bool
-	lastError           string // last operation outcome; non-empty when the most recent run failed
-	lastErrorKind       string // machine-readable kind (validation|import|staging|reload) for the last async failure
-	httpClient          *http.Client
-	stallTimeout        time.Duration // stall watchdog timeout; zero falls back to dumpStallTimeout (tests override)
-	uploadMaxBytes      int64         // upload body cap; zero falls back to defaultUploadMaxBytes (tests inject smaller)
-	uploadMaxMemory     int64         // multipart memory threshold; zero falls back to defaultUploadMaxMemory
-	renameFn            func(oldpath, newpath string) error
-	openPartFn          func(fh *multipart.FileHeader) (multipart.File, error)
-	reloadFn            func(cfg *config.Config, lockHeld bool) error
-	removeFn            func(string) error
-	broadcastProgressFn func(phase string, bytes, total int64, errText string)
-	done                chan struct{} // closed when the operation goroutine finishes
+	rt                    *core.APIRuntime
+	mu                    sync.Mutex
+	dumpMu                sync.RWMutex
+	running               bool
+	lastError             string // last operation outcome; non-empty when the most recent run failed
+	lastErrorKind         string // machine-readable kind (validation|import|staging|reload) for the last async failure
+	httpClient            *http.Client
+	stallTimeout          time.Duration // stall watchdog timeout; zero falls back to dumpStallTimeout (tests override)
+	eofProbeHeaderTimeout time.Duration
+	uploadMaxBytes        int64 // upload body cap; zero falls back to defaultUploadMaxBytes (tests inject smaller)
+	uploadMaxMemory       int64 // multipart memory threshold; zero falls back to defaultUploadMaxMemory
+	renameFn              func(oldpath, newpath string) error
+	openPartFn            func(fh *multipart.FileHeader) (multipart.File, error)
+	reloadFn              func(cfg *config.Config, lockHeld bool) error
+	removeFn              func(string) error
+	broadcastProgressFn   func(phase string, bytes, total int64, errText string)
+	done                  chan struct{} // closed when the operation goroutine finishes
 }
 
 func newDumpHandler(rt *core.APIRuntime) *dumpHandler {
@@ -260,21 +261,7 @@ func (h *dumpHandler) startDownloadOrUpdate(c *gin.Context, updateOnly bool) {
 		var succeeded bool
 		var failErr error
 		defer func() {
-			h.mu.Lock()
-			h.running = false
-			if !succeeded {
-				h.lastError = failErr.Error()
-				h.lastErrorKind = ""
-			} else {
-				h.lastError = ""
-				h.lastErrorKind = ""
-			}
-			h.mu.Unlock()
-			// Only broadcast 'done' if the download succeeded.
-			// If it failed, the error path already broadcast 'error'.
-			if succeeded {
-				h.broadcastProgress("done", 0, 0, "")
-			}
+			h.finishDownload(succeeded, failErr)
 		}()
 		res, err := r18devdump.DownloadWithOptions(ctx, client, currentSourceURL, progress, func(r io.Reader, d r18devdump.DownloadResult) error {
 			// Import pulls the stream synchronously. Watch only reads, not its
@@ -344,8 +331,9 @@ func (h *dumpHandler) startDownloadOrUpdate(c *gin.Context, updateOnly bool) {
 			// EOF probes have their own finite header budget. Preserve the
 			// remaining payload idle budget while waiting, then resume it
 			// before any adopted 206 body is read. This is not byte progress.
-			OnEOFProbeStart: watchdog.Pause,
-			OnEOFProbeDone:  watchdog.Resume,
+			OnEOFProbeStart:       watchdog.Pause,
+			OnEOFProbeDone:        watchdog.Resume,
+			EOFProbeHeaderTimeout: h.eofProbeHeaderTimeout,
 		})
 		if err != nil {
 			if watchdog.Fired() {
@@ -387,6 +375,26 @@ func (h *dumpHandler) startDownloadOrUpdate(c *gin.Context, updateOnly bool) {
 	}()
 
 	c.JSON(http.StatusAccepted, gin.H{"message": "download started", "update_only": updateOnly})
+}
+
+func (h *dumpHandler) finishDownload(succeeded bool, failErr error) {
+	h.mu.Lock()
+	h.running = false
+	if !succeeded {
+		if failErr != nil {
+			h.lastError = failErr.Error()
+		} else {
+			h.lastError = "dump operation failed unexpectedly"
+		}
+		h.lastErrorKind = ""
+	} else {
+		h.lastError = ""
+		h.lastErrorKind = ""
+	}
+	h.mu.Unlock()
+	if succeeded {
+		h.broadcastProgress("done", 0, 0, "")
+	}
 }
 
 // reloadDump reopens the dump store and triggers a config reload so the scraper

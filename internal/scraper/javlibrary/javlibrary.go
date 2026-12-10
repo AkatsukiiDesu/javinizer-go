@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	htmltext "html"
+	"net/http"
 	"net/url"
 	"path/filepath"
 	"regexp"
@@ -21,6 +22,7 @@ import (
 	"github.com/javinizer/javinizer-go/internal/logging"
 	"github.com/javinizer/javinizer-go/internal/models"
 	"github.com/javinizer/javinizer-go/internal/ratelimit"
+	"github.com/javinizer/javinizer-go/internal/scraperutil"
 )
 
 // supportedLanguages lists the language codes supported by JavLibrary.
@@ -29,41 +31,25 @@ var supportedLanguages = []string{"en", "ja", "cn", "tw"}
 
 // scraper implements the JavLibrary scraper.
 type scraper struct {
-	client        *resty.Client
-	flaresolverr  *httpclient.FlareSolverr
-	enabled       bool
-	baseURL       string
-	language      string
-	proxyOverride *models.ProxyConfig
-	downloadProxy *models.ProxyConfig
-	rateLimiter   *ratelimit.Limiter
-	settings      models.ScraperSettings // stores the full settings for Config() method
-	cookieMu      sync.Mutex             // protects cookie mutations on shared client
+	client       *resty.Client
+	flaresolverr *httpclient.FlareSolverr
+	enabled      bool
+	baseURL      string
+	language     string
+	rateLimiter  *ratelimit.Limiter
+	settings     models.ScraperSettings
+	cookieMu     sync.Mutex
+	cookies      map[string]http.Cookie
 }
 
 // New creates a new JavLibrary scraper.
 // newScraper creates a new JavLibrary scraper.
 func newScraper(settings *models.ScraperSettings, globalProxy *models.ProxyConfig, globalFlareSolverr models.FlareSolverrConfig) *scraper {
-	// Preserve decoded numeric presence without opting in to automatic cookies.
-	configForHTTP := settings.Clone()
-	configForHTTP.Cookies = nil
-
-	client, flaresolverr, err := httpclient.FromScraperSettings(&configForHTTP, globalProxy, globalFlareSolverr,
+	result := httpclient.InitScraperClient(settings, globalProxy, globalFlareSolverr,
+		httpclient.WithFlareSolverr(),
 		httpclient.WithHeaders(httpclient.StandardHTMLHeaders()),
 		httpclient.WithHeaders(httpclient.UserAgentHeader(settings.UserAgent)),
-	).BuildWithFlareSolverr()
-
-	var resolvedProxy *models.ProxyProfile
-	usingProxy := false
-	if globalProxy != nil {
-		resolvedProxy = models.ResolveScraperProxy(*globalProxy, settings.Proxy)
-		usingProxy = err == nil && globalProxy.Enabled && strings.TrimSpace(resolvedProxy.URL) != ""
-	}
-	if err != nil {
-		logging.Errorf("JavLibrary: Failed to create HTTP client with proxy/flaresolverr: %v, using explicit no-proxy fallback", err)
-		client = httpclient.NewRestyClientNoProxy(time.Duration(settings.Timeout)*time.Second, settings.RetryCount)
-		flaresolverr = nil
-	}
+	)
 
 	baseURL := settings.BaseURL
 	if baseURL == "" {
@@ -79,20 +65,18 @@ func newScraper(settings *models.ScraperSettings, globalProxy *models.ProxyConfi
 		language = "en"
 	}
 
-	if usingProxy && resolvedProxy != nil {
-		logging.Infof("JavLibrary: Using proxy %s", httpclient.SanitizeProxyURL(resolvedProxy.URL))
+	if result.ProxyEnabled && result.ProxyProfile != nil && strings.TrimSpace(result.ProxyProfile.URL) != "" {
+		logging.Infof("JavLibrary: Using proxy %s", httpclient.SanitizeProxyURL(result.ProxyProfile.URL))
 	}
 
 	return &scraper{
-		client:        client,
-		flaresolverr:  flaresolverr,
-		enabled:       settings.Enabled,
-		baseURL:       baseURL,
-		language:      language,
-		proxyOverride: settings.Proxy,
-		downloadProxy: settings.DownloadProxy,
-		rateLimiter:   ratelimit.NewLimiter(time.Duration(settings.RateLimit) * time.Millisecond),
-		settings:      settings.Clone(),
+		client:       result.Client,
+		flaresolverr: result.FlareSolverr,
+		enabled:      settings.Enabled,
+		baseURL:      baseURL,
+		language:     language,
+		rateLimiter:  ratelimit.NewLimiter(time.Duration(settings.RateLimit) * time.Millisecond),
+		settings:     settings.Clone(),
 	}
 }
 
@@ -127,28 +111,12 @@ func (s *scraper) Close() error {
 	return nil
 }
 
-// ResolveDownloadProxyForHost declares JavLibrary-owned media hosts for downloader proxy routing.
 func (s *scraper) ResolveDownloadProxyForHost(host string) (*models.ProxyConfig, *models.ProxyConfig, bool) {
-	host = strings.ToLower(strings.TrimSpace(host))
-	if host == "" {
-		return nil, nil, false
-	}
-	// JavLibrary uses c.impact.jp for its image CDN alongside javlibrary.com
-	if host == "javlibrary.com" || strings.HasSuffix(host, ".javlibrary.com") ||
-		host == "c.impact.jp" || strings.HasSuffix(host, ".c.impact.jp") {
-		return s.settings.DownloadProxy, s.settings.Proxy, true
-	}
-	return nil, nil, false
+	return scraperutil.ResolveDownloadProxyForHost(host, &s.settings, "javlibrary.com", "c.impact.jp")
 }
 
-// GetURL returns the search URL for a given ID
 func (s *scraper) CanHandleURL(rawURL string) bool {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	return host == "javlibrary.com" || strings.HasSuffix(host, ".javlibrary.com")
+	return scraperutil.URLMatchesHost(rawURL, "javlibrary.com")
 }
 
 func (s *scraper) ExtractIDFromURL(urlStr string) (string, error) {
@@ -342,7 +310,7 @@ func (s *scraper) Search(ctx context.Context, id string) (*models.ScraperResult,
 	// Check if search landed directly on a detail page (contains video_info div)
 	if strings.Contains(html, `id="video_info"`) {
 		logging.Debugf("JavLibrary: Search landed directly on detail page for %s", id)
-		return s.parseDetailPage(html, id, searchURL, s.language)
+		return s.parseSearchedPage(html, id, searchURL)
 	}
 
 	// Otherwise, look for a movie link in search results
@@ -368,7 +336,48 @@ func (s *scraper) Search(ctx context.Context, id string) (*models.ScraperResult,
 		return nil, fmt.Errorf("failed to fetch detail page: %w", err)
 	}
 
-	return s.parseDetailPage(detailHTML, id, detailURL, s.language)
+	return s.parseSearchedPage(detailHTML, id, detailURL)
+}
+
+// parseSearchedPage parses a detail page reached by searching for id. A
+// landed page or a legacy link carries no ID until parsed, so a page naming
+// another title means the search did not find id.
+func (s *scraper) parseSearchedPage(html, id, pageURL string) (*models.ScraperResult, error) {
+	result, err := s.parseDetailPage(html, id, pageURL, s.language)
+	if err == nil && scraperutil.MovieIDsConflict(result.ID, id) {
+		return nil, models.NewScraperNotFoundError("JavLibrary", fmt.Sprintf("movie %s not found on JavLibrary", id))
+	}
+	return result, err
+}
+
+func (s *scraper) storeCookies(cookies []http.Cookie) {
+	if len(cookies) == 0 {
+		return
+	}
+	s.cookieMu.Lock()
+	if s.cookies == nil {
+		s.cookies = make(map[string]http.Cookie, len(cookies))
+	}
+	for _, c := range cookies {
+		if c.Name != "" {
+			s.cookies[c.Name] = c
+		}
+	}
+	s.cookieMu.Unlock()
+}
+
+func (s *scraper) snapshotCookies() []*http.Cookie {
+	s.cookieMu.Lock()
+	defer s.cookieMu.Unlock()
+	if len(s.cookies) == 0 {
+		return nil
+	}
+	out := make([]*http.Cookie, 0, len(s.cookies))
+	for _, c := range s.cookies {
+		cc := c
+		out = append(out, &cc)
+	}
+	return out
 }
 
 // fetchPageCtx fetches a page via FlareSolverr (if enabled) or direct HTTP with context support.
@@ -382,8 +391,11 @@ func (s *scraper) fetchPageCtx(ctx context.Context, url string) (string, error) 
 	// so userinfo or signed query parameters never leak.
 	logURL := redactPageURL(url)
 
-	// Try direct request first and only escalate to FlareSolverr on blocked/challenge responses.
-	resp, err := s.client.R().SetContext(ctx).Get(url)
+	req := s.client.R().SetContext(ctx)
+	if cookies := s.snapshotCookies(); len(cookies) > 0 {
+		req.SetCookies(cookies)
+	}
+	resp, err := req.Get(url)
 	if err == nil && resp != nil && resp.StatusCode() == 200 {
 		html := string(resp.Body())
 		if !challengedetect.IsCloudflareChallengePage(html) {
@@ -399,7 +411,7 @@ func (s *scraper) fetchPageCtx(ctx context.Context, url string) (string, error) 
 	// which happens when useFlareSolverr=true (based on scraper/global FlareSolverr config).
 	if s.flaresolverr != nil {
 		logging.Infof("JavLibrary: Using FlareSolverr for %s", logURL)
-		html, cookies, fsErr := s.flaresolverr.ResolveURL(url)
+		html, cookies, fsErr := s.flaresolverr.ResolveURLCtx(ctx, url)
 		if fsErr == nil {
 			if challengedetect.IsCloudflareChallengePage(html) {
 				return "", models.NewScraperChallengeError(
@@ -407,13 +419,11 @@ func (s *scraper) fetchPageCtx(ctx context.Context, url string) (string, error) 
 					"JavLibrary returned a Cloudflare challenge page (request blocked; check FlareSolverr/proxy configuration)",
 				)
 			}
-			// Apply cookies to client for subsequent requests (thread-safe)
-			s.cookieMu.Lock()
-			for _, c := range cookies {
-				s.client.SetCookie(&c)
-			}
-			s.cookieMu.Unlock()
+			s.storeCookies(cookies)
 			return html, nil
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
 		}
 		logging.Warnf("JavLibrary: FlareSolverr failed, falling back to direct request result: %v", fsErr)
 	}
@@ -503,7 +513,7 @@ func (s *scraper) parseDetailPage(html string, id string, sourceURL string, lang
 	result.Director = s.extractField(doc, "video_director")
 	result.Maker = s.extractField(doc, "video_maker")
 	result.Label = s.extractField(doc, "video_label")
-	result.Series = s.extractSeries(html)
+	result.Series = s.extractSeries(doc)
 	result.Genres = s.extractGenres(html)
 	result.Actresses, result.CastNameEvidence = s.extractActressesWithEvidence(html)
 	result.CastNameProvenance = castNameProvenance(result.Actresses, result.CastNameEvidence)
@@ -796,21 +806,8 @@ func (s *scraper) extractDescription(html string) string {
 	return ""
 }
 
-// extractSeries extracts the series name from the video_series div
-func (s *scraper) extractSeries(html string) string {
-	// Series is in: <div id="video_series"><a href="...">SeriesName</a></div>
-	re := regexp.MustCompile(`id="video_series"[^>]*>[\s\S]*?<a[^>]*>([^<]+)</a>`)
-	matches := re.FindStringSubmatch(html)
-	if len(matches) > 1 {
-		return strings.TrimSpace(matches[1])
-	}
-	// Fallback: any text near "Series:"
-	re = regexp.MustCompile(`Series:[\s\S]*?<a[^>]*>([^<]+)</a>`)
-	matches = re.FindStringSubmatch(html)
-	if len(matches) > 1 {
-		return strings.TrimSpace(matches[1])
-	}
-	return ""
+func (s *scraper) extractSeries(doc *goquery.Document) string {
+	return s.extractField(doc, "video_series")
 }
 
 // extractRating extracts the movie rating (score) from the JavLibrary page.
@@ -1027,31 +1024,19 @@ func (s *scraper) extractMovieURLFromHTML(html string, searchID string) string {
 	// Pattern 1: Current JavLibrary format uses relative HTML links
 	// e.g., <div class="video" id="vid_javliat76u"> with <div class="id">ONED-025</div>
 	matches := reVideoThumbDiv.FindAllStringSubmatch(html, -1)
-	normalizedSearch := strings.ToUpper(strings.ReplaceAll(searchID, "-", ""))
-
-	firstVidID := ""
+	picker := scraperutil.NewMovieIDPicker(searchID)
+	offered := false
 	for _, m := range matches {
-		// reVideoThumbDiv captures the displayed catalog ID in group 1.
-		displayID := strings.ToUpper(strings.ReplaceAll(m[1], "-", ""))
-
 		// Extract vid_ ID from the full match (order-independent)
-		vidMatch := reVideoThumbID.FindStringSubmatch(m[0])
-		if len(vidMatch) < 2 {
-			continue
-		}
-		vidID := vidMatch[1]
-
-		if displayID == normalizedSearch {
-			return "?v=" + vidID
-		}
-		if firstVidID == "" {
-			firstVidID = vidID
+		if vidMatch := reVideoThumbID.FindStringSubmatch(m[0]); len(vidMatch) > 1 {
+			// reVideoThumbDiv captures the displayed catalog ID in group 1.
+			picker.Offer("?v="+vidMatch[1], m[1])
+			offered = true
 		}
 	}
-
-	if firstVidID != "" {
-		logging.Debugf("JavLibrary: No exact match for %s, using first result vid=%s", searchID, firstVidID)
-		return "?v=" + firstVidID
+	if offered {
+		detailPath, _ := picker.Pick()
+		return detailPath
 	}
 
 	// Pattern 2: Legacy format with ?v= query parameter

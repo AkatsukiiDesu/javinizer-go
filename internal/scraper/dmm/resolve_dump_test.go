@@ -10,11 +10,9 @@ import (
 	"testing"
 
 	"github.com/go-resty/resty/v2"
-	"github.com/javinizer/javinizer-go/internal/mocks"
 	"github.com/javinizer/javinizer-go/internal/models"
 	"github.com/javinizer/javinizer-go/internal/ratelimit"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -60,9 +58,7 @@ func (c *countingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func newResolveFixture(t *testing.T, dump models.R18DevDumpLookup) (*scraper, *countingTransport) {
 	t.Helper()
-	repo := mocks.NewMockContentIDMappingRepositoryInterface(t)
-	repo.EXPECT().FindBySearchID(mock.Anything, mock.Anything).Return(nil, errors.New("not found")).Maybe()
-	repo.EXPECT().Create(mock.Anything, mock.Anything).Return(nil).Maybe()
+	repo := newDMMTestRepo(t)
 
 	tr := &countingTransport{body: "<html><body>no results</body></html>"}
 	client := resty.New().SetTransport(tr)

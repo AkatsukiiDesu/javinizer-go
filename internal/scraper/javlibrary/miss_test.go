@@ -574,14 +574,14 @@ func TestMiss_ExtractSeries(t *testing.T) {
 		html     string
 		expected string
 	}{
-		{"video_series", `id="video_series"><a href="/series/1">TestSeries</a>`, "TestSeries"},
-		{"Series fallback", `Series:<a href="/series/1">AltSeries</a>`, "AltSeries"},
+		{"video_series", `<div id="video_series"><a href="/series/1">TestSeries</a></div>`, "TestSeries"},
+		{"empty video_series with sibling link", `<div id="video_series"></div><div id="video_genres"><a href="/genre/1">Drama</a></div>`, ""},
 		{"no series", `<html>nothing</html>`, ""},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.expected, s.extractSeries(tt.html))
+			assert.Equal(t, tt.expected, s.extractSeries(mustParseDoc(t, tt.html)))
 		})
 	}
 }
@@ -663,10 +663,10 @@ func TestMiss_ExtractMovieURLFromHTML(t *testing.T) {
 		assert.Empty(t, result)
 	})
 
-	t.Run("first result fallback", func(t *testing.T) {
+	t.Run("other titles only", func(t *testing.T) {
 		html := buildJLSearchHTML("javliabc1", "OTHER-999")
 		result := s.extractMovieURLFromHTML(html, "IPX-535")
-		assert.Contains(t, result, "v=javliabc1")
+		assert.Empty(t, result)
 	})
 }
 

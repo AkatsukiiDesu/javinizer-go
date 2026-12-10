@@ -1,8 +1,11 @@
-	import * as m from '$lib/paraglide/messages';
+import * as m from '$lib/paraglide/messages';
+import { untrack } from 'svelte';
 import { apiClient } from '$lib/api/client';
 import { toastStore } from '$lib/stores/toast';
 import { confirmDialog } from '$lib/stores/dialog.svelte';
 import {
+	getProxyProfileNames as getProxyProfileNamesFromConfig,
+	getScraperConfigNames as getScraperConfigNamesFromConfig,
 	getScraperProxyMode as getScraperProxyModePure,
 	type ScraperProxyMode,
 } from '$lib/proxy/proxy-logic';
@@ -57,12 +60,25 @@ export interface ScraperStore {
 interface ScraperStoreDeps {
 	getConfig: () => Config | null;
 	setConfig: (config: Config | null) => void;
-	getProxyProfileNames: () => string[];
-	refreshLocalProxyProfileChoices: (scrapers: ScraperItem[]) => ScraperItem[];
+	getProxyConfig?: () => Config | null;
+	getConfigVersion?: () => number;
+	getProfileId?: () => string | undefined;
 }
 
 export function createScraperStore(deps: ScraperStoreDeps): ScraperStore {
 	let scrapers = $state<ScraperItem[]>([]);
+
+	if (deps.getConfigVersion) {
+		const getConfigVersion = deps.getConfigVersion;
+		$effect(() => {
+			if (getConfigVersion() > 0) {
+				untrack(() => {
+					stripLegacyDownloadProxyFields();
+					void buildScraperList();
+				});
+			}
+		});
+	}
 
 	async function buildScraperList() {
 		const config = deps.getConfig();
@@ -73,7 +89,10 @@ export function createScraperStore(deps: ScraperStoreDeps): ScraperStore {
 		if (!Array.isArray(sc.priority)) sc.priority = [];
 
 		try {
-			const response = await apiClient.getAvailableScrapers();
+			const profileId = deps.getProfileId?.();
+			const response = profileId
+				? await apiClient.getAvailableScrapers(profileId)
+				: await apiClient.getAvailableScrapers();
 
 			const scraperDisplayNames: Record<string, string> = {};
 			const scraperOptionsMap: Record<string, ScraperOption[]> = {};
@@ -120,7 +139,6 @@ export function createScraperStore(deps: ScraperStoreDeps): ScraperStore {
 					options: scraperOptionsMap[name] || [],
 				};
 			});
-			scrapers = deps.refreshLocalProxyProfileChoices(scrapers);
 		} catch (e) {
 			toastStore.error(m.settings_scraper_fetch_failed());
 			const mergedOrder: string[] = [];
@@ -133,14 +151,12 @@ export function createScraperStore(deps: ScraperStoreDeps): ScraperStore {
 				}
 			});
 
-			Object.keys(sc)
-				.filter((name: string) => name !== 'priority' && name !== 'proxy')
-				.forEach((name: string) => {
-					if (!seen.has(name)) {
-						mergedOrder.push(name);
-						seen.add(name);
-					}
-				});
+			getScraperConfigNames().forEach((name: string) => {
+				if (!seen.has(name)) {
+					mergedOrder.push(name);
+					seen.add(name);
+				}
+			});
 
 			scrapers = mergedOrder.map((name: string) => ({
 				name,
@@ -149,7 +165,6 @@ export function createScraperStore(deps: ScraperStoreDeps): ScraperStore {
 				expanded: false,
 				options: [],
 			}));
-			scrapers = deps.refreshLocalProxyProfileChoices(scrapers);
 		}
 	}
 
@@ -168,19 +183,7 @@ export function createScraperStore(deps: ScraperStoreDeps): ScraperStore {
 	}
 
 	function getScraperConfigNames(): string[] {
-		const config = deps.getConfig();
-		if (!config?.scrapers) return [];
-		return Object.keys(config.scrapers).filter(
-			(name: string) =>
-				![
-					'priority',
-					'proxy',
-					'user_agent',
-					'referer',
-					'timeout_seconds',
-					'request_timeout_seconds',
-				].includes(name),
-		);
+		return getScraperConfigNamesFromConfig(deps.getConfig());
 	}
 
 	function stripLegacyDownloadProxyFields(): void {
@@ -224,7 +227,8 @@ export function createScraperStore(deps: ScraperStoreDeps): ScraperStore {
 				proxyCfg.enabled = true;
 				if (!(proxyCfg.profile ?? '').trim()) {
 					const defaultProfile = config.scrapers.proxy?.default_profile ?? '';
-					const firstProfile = deps.getProxyProfileNames()[0] ?? '';
+					const proxySource = deps.getProxyConfig ? deps.getProxyConfig() : config;
+					const firstProfile = getProxyProfileNamesFromConfig(proxySource)[0] ?? '';
 					proxyCfg.profile = defaultProfile || firstProfile;
 				}
 				break;
@@ -362,18 +366,32 @@ export function createScraperStore(deps: ScraperStoreDeps): ScraperStore {
 		config.scrapers.referer = sanitizeHeaderValue(target.value);
 	}
 
-	function updateConfigFromScrapers() {
+	function updateEnabledFromScrapers() {
 		const config = deps.getConfig();
 		if (!config) return;
 		if (!config.scrapers) config.scrapers = {};
 		const sc = config.scrapers;
 
-		sc.priority = scrapers.map((s) => s.name);
-
 		scrapers.forEach((scraper) => {
 			if (!sc[scraper.name]) sc[scraper.name] = {} as ScraperSettings;
 			(sc[scraper.name] as ScraperSettings).enabled = scraper.enabled;
 		});
+	}
+
+	function updateConfigFromScrapers() {
+		const config = deps.getConfig();
+		if (!config) return;
+		if (!config.scrapers) config.scrapers = {};
+		config.scrapers.priority = scrapers.map((s) => s.name);
+		updateEnabledFromScrapers();
+	}
+
+	function syncScrapersToggleState() {
+		if (deps.getProfileId?.()) {
+			updateEnabledFromScrapers();
+		} else {
+			updateConfigFromScrapers();
+		}
 	}
 
 	function moveScraperUp(index: number) {
@@ -410,12 +428,32 @@ export function createScraperStore(deps: ScraperStoreDeps): ScraperStore {
 		}
 
 		scrapers[index].enabled = willBeEnabled;
-		updateConfigFromScrapers();
+		if (!willBeEnabled) {
+			updateEnabledFromScrapers();
+		} else if (!deps.getProfileId?.()) {
+			const config = deps.getConfig();
+			if (config) {
+				if (!config.scrapers) config.scrapers = {};
+				const currentPriority = Array.isArray(config.scrapers.priority)
+					? config.scrapers.priority
+					: [];
+				if (!currentPriority.includes(scraper.name)) {
+					const prioritySet = new Set(currentPriority);
+					prioritySet.add(scraper.name);
+					config.scrapers.priority = scrapers
+						.map((s) => s.name)
+						.filter((name) => prioritySet.has(name));
+				}
+			}
+			updateEnabledFromScrapers();
+		} else {
+			updateEnabledFromScrapers();
+		}
 	}
 
 	function selectAllScrapers() {
 		scrapers = scrapers.map((scraper) => ({ ...scraper, enabled: true }));
-		updateConfigFromScrapers();
+		syncScrapersToggleState();
 	}
 
 	async function clearAllScrapers() {
@@ -445,7 +483,7 @@ export function createScraperStore(deps: ScraperStoreDeps): ScraperStore {
 			}
 		}
 		scrapers = scrapers.map((scraper) => ({ ...scraper, enabled: false }));
-		updateConfigFromScrapers();
+		updateEnabledFromScrapers();
 	}
 
 	function getScraperUsage(scraperName: string): { count: number; fields: string[] } {
@@ -459,7 +497,7 @@ export function createScraperStore(deps: ScraperStoreDeps): ScraperStore {
 			{ key: 'description', label: 'Description' },
 			{ key: 'release_date', label: 'Release Date' },
 			{ key: 'runtime', label: 'Runtime' },
-			{ key: 'code', label: 'Content ID' },
+			{ key: 'content_id', label: 'Content ID' },
 			{ key: 'actress', label: 'Actresses' },
 			{ key: 'genre', label: 'Genres' },
 			{ key: 'director', label: 'Director' },
@@ -477,8 +515,7 @@ export function createScraperStore(deps: ScraperStoreDeps): ScraperStore {
 		const fieldsUsing: string[] = [];
 
 		metadataFields.forEach((field) => {
-			const fieldPriority =
-			config?.metadata?.priority?.[field.key];
+			const fieldPriority = config?.metadata?.priority?.[field.key];
 			const priority = fieldPriority && fieldPriority.length > 0 ? fieldPriority : globalPriority;
 
 			if (priority.includes(scraperName)) {

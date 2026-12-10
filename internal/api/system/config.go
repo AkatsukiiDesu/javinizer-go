@@ -1,17 +1,22 @@
 package system
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/gin-gonic/gin"
+
+	contracts "github.com/javinizer/javinizer-go/internal/api/contracts"
 	"github.com/javinizer/javinizer-go/internal/api/core"
 	"github.com/javinizer/javinizer-go/internal/config"
 	"github.com/javinizer/javinizer-go/internal/logging"
 	"github.com/javinizer/javinizer-go/internal/models"
-
-	contracts "github.com/javinizer/javinizer-go/internal/api/contracts"
 )
+
+const maxConfigBodySize = 10 << 20
 
 // UpdateConfigRequest represents a configuration update request with proxy verification.
 type UpdateConfigRequest struct {
@@ -60,27 +65,30 @@ func updateConfig(rt *core.APIRuntime) gin.HandlerFunc {
 	svc := NewConfigUpdateService(rt, deps.ConfigFile)
 
 	return func(c *gin.Context) {
-		// Serialize updates to prevent concurrent read-modify-write races
-		rt.GetRuntime().ConfigUpdateMu.Lock()
-		defer rt.GetRuntime().ConfigUpdateMu.Unlock()
-
-		// Parse incoming config
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxConfigBodySize)
 		var req UpdateConfigRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				c.JSON(http.StatusRequestEntityTooLarge, contracts.ErrorResponse{Error: "Configuration request is too large", Code: configInvalidCode})
+				return
+			}
 			c.JSON(http.StatusBadRequest, contracts.ErrorResponse{Error: "Invalid configuration format", Code: configInvalidCode})
 			return
 		}
 
-		oldCfg := deps.CoreDeps.GetConfig()
-		err := svc.ValidateAndApply(oldCfg, &req.Config, req.ProxyVerificationTokens)
-		if err != nil {
-			status, msg := mapConfigErrorToHTTP(err)
-			c.JSON(status, configErrorResponse(status, msg))
-			return
-		}
+		rt.EnsureRuntime().WithConfigUpdateLock(func() {
+			oldCfg := deps.CoreDeps.GetConfig()
+			err := svc.ValidateAndApply(oldCfg, &req.Config, req.ProxyVerificationTokens)
+			if err != nil {
+				status, msg := mapConfigErrorToHTTP(err)
+				c.JSON(status, configErrorResponse(status, msg))
+				return
+			}
 
-		c.JSON(http.StatusOK, gin.H{
-			"message": "Configuration saved and reloaded successfully",
+			c.JSON(http.StatusOK, gin.H{
+				"message": "Configuration saved and reloaded successfully",
+			})
 		})
 	}
 }
@@ -178,18 +186,17 @@ func validateProxySaveConfig(deps *core.APIDeps, newCfg *config.Config, tokens m
 		oldProxy.DefaultProfile != normalizedProxy.DefaultProfile ||
 		!proxyProfilesEqual(oldProxy.Profiles, normalizedProxy.Profiles)
 
-	if globalChanged {
+	if globalChanged && normalizedProxy.Enabled {
 		if err := verifyChangedProxySettings(deps.TokenStore, tokens, "global", "proxy", normalizedProxy); err != nil {
 			return err
 		}
 	}
 
-	// Check if FlareSolverr settings changed
 	flareSolverrChanged := oldCfg.Scrapers.FlareSolverr.Enabled != newCfg.Scrapers.FlareSolverr.Enabled ||
 		oldCfg.Scrapers.FlareSolverr.URL != newCfg.Scrapers.FlareSolverr.URL ||
 		oldCfg.Scrapers.FlareSolverr.Timeout != newCfg.Scrapers.FlareSolverr.Timeout
 
-	if flareSolverrChanged {
+	if flareSolverrChanged && newCfg.Scrapers.FlareSolverr.Enabled {
 		return verifyChangedProxySettings(deps.TokenStore, tokens, "flaresolverr", "flaresolverr", newCfg.Scrapers.FlareSolverr)
 	}
 
@@ -271,6 +278,15 @@ func preserveRedactedSecrets(old, new *config.Config) {
 		if newSettings.APIKey == models.RedactedValue {
 			newSettings.APIKey = oldSettings.APIKey
 		}
+		if len(oldSettings.Cookies) > 0 && len(newSettings.Cookies) > 0 {
+			for cookieName, cookieVal := range newSettings.Cookies {
+				if cookieVal == models.RedactedValue {
+					if oldVal, exists := oldSettings.Cookies[cookieName]; exists {
+						newSettings.Cookies[cookieName] = oldVal
+					}
+				}
+			}
+		}
 	}
 }
 
@@ -289,6 +305,24 @@ func preserveRedactedProxyProfiles(old, new map[string]models.ProxyProfile) {
 		if newProfile.Password == models.RedactedValue {
 			newProfile.Password = oldProfile.Password
 		}
+		if isRedactedProxyURLMatch(oldProfile, newProfile) {
+			newProfile.URL = oldProfile.URL
+		}
 		new[k] = newProfile
 	}
+}
+
+func isRedactedProxyURLMatch(oldProfile, newProfile models.ProxyProfile) bool {
+	if newProfile.URL == "" || oldProfile.URL == "" {
+		return false
+	}
+	oldRedactedURL := oldProfile.Redact().URL
+	if newProfile.URL == oldRedactedURL {
+		return true
+	}
+	if !strings.Contains(newProfile.URL, models.RedactedValue) {
+		return false
+	}
+	escaped := strings.ReplaceAll(newProfile.URL, models.RedactedValue, url.PathEscape(models.RedactedValue))
+	return escaped == oldRedactedURL
 }

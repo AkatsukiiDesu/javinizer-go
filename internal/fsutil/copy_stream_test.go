@@ -60,6 +60,6 @@ func (f *failingWriter) Write(p []byte) (int, error) {
 }
 
 func TestCopyStream_PropagatesWriteErrors(t *testing.T) {
-	_, err := copyStream(&failingWriter{after: 10}, bytes.NewReader(make([]byte, copyBufferSize*2)))
+	_, err := copyStream(&failingWriter{}, bytes.NewReader(make([]byte, copyBufferSize*2)))
 	assert.Error(t, err)
 }

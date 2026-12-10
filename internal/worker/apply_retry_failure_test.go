@@ -8,13 +8,16 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/javinizer/javinizer-go/internal/mocks"
-	"github.com/javinizer/javinizer-go/internal/models"
-	"github.com/javinizer/javinizer-go/internal/worker/jobpersist"
-	"github.com/javinizer/javinizer-go/internal/worker/resultstore"
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+
+	"github.com/javinizer/javinizer-go/internal/mocks"
+	"github.com/javinizer/javinizer-go/internal/models"
+	"github.com/javinizer/javinizer-go/internal/poster"
+	"github.com/javinizer/javinizer-go/internal/scrape"
+	"github.com/javinizer/javinizer-go/internal/worker/jobpersist"
+	"github.com/javinizer/javinizer-go/internal/worker/resultstore"
 )
 
 func TestFencedSkipRetryFailureSurvivesRestartWithoutRevisingDomain(t *testing.T) {
@@ -32,7 +35,7 @@ func TestFencedSkipRetryFailureSurvivesRestartWithoutRevisingDomain(t *testing.T
 	job.results = f.store
 	f.inputs.RecordApplyRetryFailure = job.recordApplyRetryFailure
 	fs, dir := witnessFixture(t)
-	witness := promoteWitness{PosterID: f.movie.ID, URL: f.movie.Poster.PosterURL, ResultID: admitted.ResultID, PrevRevision: admitted.Revision, OldSHA: map[string]string{"crop": shaContentHex([]byte("old-bytes"))}}
+	witness := promoteWitness{PosterID: f.movie.ID, URL: f.movie.Poster.PosterURL, ResultID: admitted.ResultID, PrevRevision: admitted.Revision, OldSHA: map[string]string{"crop": poster.SHA256Hex([]byte("old-bytes"))}}
 	payload, err := json.Marshal(witness)
 	require.NoError(t, err)
 	require.NoError(t, afero.WriteFile(fs, filepath.Join(dir, ".promote-"+f.movie.ID+".json"), payload, 0o644))
@@ -135,4 +138,27 @@ func TestApplyRetryFailurePersistenceErrorsAndConcurrentSnapshots(t *testing.T) 
 	require.ErrorContains(t, persistToDatabase(repo, job), "disk full")
 	require.Contains(t, job.GetStatus().PersistError, "disk full")
 	require.Equal(t, models.JobStatusFailed, job.GetStatus().Results["a"].Status)
+}
+
+func TestWorkerRemainingCoverageEdges(t *testing.T) {
+	require.False(t, retryWritebackClearedFailure(applyPhaseInputs{}, applyFileOutcome{FilePath: "/x.mp4"}))
+
+	err := formatPosterWitnessConflict("IPX-100", poster.WitnessConflictKind(99))
+	var conflictErr *EditAdmissionConflictError
+	require.ErrorAs(t, err, &conflictErr)
+	require.Contains(t, conflictErr.Error(), "witness unresolved")
+
+	movieRepo := mocks.NewMockMovieRepositoryInterface(t)
+	movieRepo.EXPECT().UpsertWithTranslations(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil, context.Canceled)
+	handled := persistScrapeOutcome(
+		context.Background(),
+		scrapeFileOutcome{
+			FilePath: "/x.mp4",
+			MovieID:  "IPX-100",
+			Result:   &scrape.ScrapeResult{Movie: &models.Movie{ID: "IPX-100"}},
+		},
+		scrapePhaseInputs{MovieRepo: movieRepo},
+		nil,
+	)
+	require.False(t, handled)
 }

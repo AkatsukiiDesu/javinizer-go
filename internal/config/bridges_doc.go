@@ -36,8 +36,7 @@
 // │ internal/scrape      │ ConfigFromAppConfig                                │
 // │ internal/scrape      │ NewTranslatorFromApp                               │
 // │ internal/scraper     │ ScraperRegistryConfigFromApp                       │
-// │ internal/translation │ ConfigFromApp                                      │
-// │ internal/workflow    │ workflowConfigFromAppConfig                        │
+// │ internal/translation │ ConfigFromApp (type alias)                         │
 // └──────────────────────┴──────────────────────────────────────────────────────┘
 //
 // Reverse index — config field paths → bridges that read them:
@@ -87,6 +86,7 @@
 //	cfg.Metadata.NFO.Feature.IncludeTrailer         → nfo
 //	cfg.Metadata.NFO.Feature.PerFile                → api/core, nfo, workflow
 //	cfg.Metadata.Priority                    → aggregator
+//	cfg.Metadata.Priority.PerFieldOverride() → scrape
 //	cfg.Metadata.NFO.Format.RatingSource           → nfo
 //	cfg.Metadata.RequiredFields              → aggregator
 //	cfg.Metadata.NFO.Extra.Tag                    → nfo
@@ -130,6 +130,10 @@
 //	cfg.Output.Operation.GroupActressName             → downloader, nfo, organizer, workflow
 //	cfg.Output.Operation.GroupUnknownActressName     → downloader, nfo, organizer, workflow
 //	cfg.Output.MediaFormat.MaxPosterHeight            → api/core, downloader
+//	cfg.Output.MediaFormat.MaxImageWidth              → downloader
+//	cfg.Output.MediaFormat.MaxImageHeight             → downloader
+//	cfg.Output.MediaFormat.MaxImageSizeKB             → downloader
+//	cfg.Output.MediaFormat.ImageQuality               → downloader
 //	cfg.Output.Template.MaxPathLength                → organizer
 //	cfg.Output.Template                             → nfo
 //	cfg.Output.Template.MaxTitleLength               → organizer
@@ -153,7 +157,7 @@
 //	cfg.Scrapers.Proxy                      → api/core, scraper, workflow
 //	cfg.Scrapers.ScrapeActress              → scraper, scrape
 //	cfg.Scrapers.TimeoutSeconds             → scraper
-//	cfg.Scrapers.RequestTimeoutSeconds      → api/core
+//	cfg.Scrapers.RequestTimeoutSeconds      → scrape
 //	cfg.Scrapers.UserAgent                  → api/core, downloader, scrape
 //	cfg.Scrapers.Referer                    → api/core, scrape
 //	cfg.Server.Host                         → api/core

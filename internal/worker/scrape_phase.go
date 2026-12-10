@@ -16,22 +16,17 @@ import (
 	"github.com/javinizer/javinizer-go/internal/panicutil"
 	"github.com/javinizer/javinizer-go/internal/progress"
 	"github.com/javinizer/javinizer-go/internal/scrape"
-	"github.com/javinizer/javinizer-go/internal/timeout"
 	"github.com/javinizer/javinizer-go/internal/worker/fanout"
 	"github.com/javinizer/javinizer-go/internal/worker/resultstore"
 	"github.com/javinizer/javinizer-go/internal/workflow"
 )
 
 // ScrapePhase runs the batch scrape step across a set of files.
-type ScrapePhase interface {
-	Run(ctx context.Context, inputs scrapePhaseInputs, files []string, cfg ScrapePhaseConfig)
-}
+type ScrapePhase struct{}
 
-type scrapePhase struct{}
-
-// NewScrapePhase returns the default ScrapePhase implementation.
-func NewScrapePhase() ScrapePhase {
-	return &scrapePhase{}
+// NewScrapePhase returns the default ScrapePhase runner.
+func NewScrapePhase() *ScrapePhase {
+	return &ScrapePhase{}
 }
 
 // scrapeFileOutcome captures the result of scraping a single file.
@@ -41,21 +36,22 @@ func NewScrapePhase() ScrapePhase {
 // batch path). The dedicated persist pool reads Result.Movie to persist off
 // the per-goroutine critical path. It is nil for the failed/error/panic paths.
 type scrapeFileOutcome struct {
-	FilePath  string
-	MovieID   string
-	Success   bool
-	Failed    bool // true if scrape failed (not panic)
-	Panic     bool // true if goroutine panicked
-	Cancelled bool // true if scrape failed due to context.Canceled
-	PanicMsg  string
-	ErrorMsg  string
-	Result    *scrape.ScrapeResult
-	Meta      *workflow.OrchestrationMeta
+	FilePath      string
+	MovieID       string
+	Success       bool
+	Failed        bool // true if scrape failed (not panic)
+	Panic         bool
+	Cancelled     bool
+	WithheldMovie bool
+	PanicMsg      string
+	ErrorMsg      string
+	Result        *scrape.ScrapeResult
+	Meta          *workflow.OrchestrationMeta
 }
 
 // Run executes the scrape phase: setup errgroup → iterate files → dispatch
 // scrapeFile → collect outcomes → track results → mark lifecycle.
-func (p *scrapePhase) Run(ctx context.Context, inputs scrapePhaseInputs, files []string, cfg ScrapePhaseConfig) {
+func (p *ScrapePhase) Run(ctx context.Context, inputs scrapePhaseInputs, files []string, cfg ScrapePhaseConfig) {
 	defer func() {
 		if r := recover(); r != nil {
 			panicErr := panicutil.FormatRecover(r)
@@ -99,7 +95,8 @@ func (p *scrapePhase) Run(ctx context.Context, inputs scrapePhaseInputs, files [
 	)
 
 	if err := ctx.Err(); err != nil {
-		trackScrapeResults(inputs, outcomes, nil)
+		skipped := cancelUnpersistedOutcomes(inputs, outcomes, err)
+		trackScrapeResults(inputs, outcomes, skipped)
 		inputs.Lifecycle.MarkCancelled()
 		return
 	}
@@ -253,12 +250,13 @@ func interpretScrapeResult(
 			fileStatus = models.JobStatusCancelled
 			outcome.Cancelled = true
 		}
-		errMsg, errorCode := classifyFileScrapeError(err)
+		errMsg, errorCode, errorScrapers := classifyFileScrapeError(err)
 		inputs.Updater.UpdateFileResult(filePath, &resultstore.MovieResult{
 			FileMatchInfo: fmi,
 			Status:        fileStatus,
 			Error:         errMsg,
 			ErrorCode:     errorCode,
+			ErrorScrapers: errorScrapers,
 			StartedAt:     startTime,
 			EndedAt:       &now,
 		})
@@ -282,6 +280,7 @@ func interpretScrapeResult(
 		// to lift a message from, so fall back to a generic "no result".
 		errorMsg := "no result"
 		errorCode := string(models.ScraperErrorKindUnknown)
+		var errorScrapers []string
 		if result != nil {
 			if strings.TrimSpace(result.Message) != "" {
 				errorMsg = result.Message
@@ -289,12 +288,16 @@ func interpretScrapeResult(
 			if result.FailureKind != "" {
 				errorCode = string(result.FailureKind)
 			}
+			if len(result.FailureScrapers) > 0 {
+				errorScrapers = append([]string(nil), result.FailureScrapers...)
+			}
 		}
 		inputs.Updater.UpdateFileResult(filePath, &resultstore.MovieResult{
 			FileMatchInfo: fmi,
 			Status:        models.JobStatusFailed,
 			Error:         errorMsg,
 			ErrorCode:     errorCode,
+			ErrorScrapers: errorScrapers,
 			StartedAt:     startTime,
 			EndedAt:       &now,
 		})
@@ -348,6 +351,7 @@ func interpretScrapeResult(
 	// restart must never turn it into unconstrained review/save input.
 	if cmd.SkipPersist && cmd.ForceRefresh {
 		fileResult.Movie = nil
+		outcome.WithheldMovie = true
 	}
 	// Batch DB writes happen in the bounded persistence pool. Do not expose a
 	// successful evidence report until that authoritative write has succeeded.
@@ -463,25 +467,11 @@ func scrapeFile(
 	// progress.FromContext. Use taskCtx, not the parent egCtx.
 	taskCtx = progress.WithReporter(taskCtx, reporter)
 
-	// Nest the overall scrape operation timeout (scrapers.request_timeout_seconds)
-	// inside the worker_timeout task context. The sooner deadline wins via
-	// min(worker_timeout, request_timeout_seconds) — see design D3.
-	scrapeCtx := taskCtx
-	if inputs.Concurrency.RequestTimeout > 0 {
-		resolved := timeout.FromDuration(inputs.Concurrency.RequestTimeout, "config:scrapers.request_timeout_seconds")
-		logging.Debugf("Scrape: applying request timeout %s (nested within worker_timeout)", resolved)
-		var scrapeCancel context.CancelFunc
-		scrapeCtx, scrapeCancel = context.WithTimeout(taskCtx, resolved.Duration)
-		defer scrapeCancel()
-	}
-
-	result, meta, err := inputs.WF.Scrape(scrapeCtx, cmd)
+	result, meta, err := inputs.WF.Scrape(taskCtx, cmd)
 
 	// Step 3: Interpret the result.
-	// If the request timeout fired, surface it as a failure rather than
-	// persisting a partial/successful result from an expired context.
-	if scrapeCtx.Err() != nil && err == nil {
-		err = scrapeCtx.Err()
+	if taskCtx.Err() != nil && err == nil {
+		err = taskCtx.Err()
 		if result == nil {
 			result = &scrape.ScrapeResult{Status: scrape.StatusFailed, Message: scrapeTimeoutMessage}
 		} else {
@@ -605,7 +595,7 @@ func persistScrapeOutcome(ctx context.Context, o scrapeFileOutcome, inputs scrap
 	// place (resets association slices to reapply associations). The in-memory
 	// MovieResult.Movie shares the result.Movie pointer, so mutating it here
 	// would race with concurrent API/UI readers under -race.
-	if o.Result.OfflineEvidence != nil && ctx.Err() != nil {
+	if requiresPersistBeforeExpose(o) && ctx.Err() != nil {
 		markUnpersistedEvidenceCancelled(inputs.Updater, o.FilePath, ctx.Err())
 		return true
 	}
@@ -622,8 +612,8 @@ func persistScrapeOutcome(ctx context.Context, o scrapeFileOutcome, inputs scrap
 	}
 	saved, err := database.UpsertWithDisplayTitle(ctx, inputs.MovieRepo, cloned, genreTrans, actressTrans, render)
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			if o.Result.OfflineEvidence != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if requiresPersistBeforeExpose(o) {
 				markUnpersistedEvidenceCancelled(inputs.Updater, o.FilePath, err)
 				return true
 			}
@@ -727,15 +717,34 @@ func persistScrapeOutcome(ctx context.Context, o scrapeFileOutcome, inputs scrap
 	return true
 }
 
-func classifyFileScrapeError(err error) (errMsg, errorCode string) {
+func requiresPersistBeforeExpose(o scrapeFileOutcome) bool {
+	return o.WithheldMovie || (o.Result != nil && o.Result.OfflineEvidence != nil)
+}
+
+func cancelUnpersistedOutcomes(inputs scrapePhaseInputs, outcomes []scrapeFileOutcome, cause error) map[string]bool {
+	var skipped map[string]bool
+	for _, o := range outcomes {
+		if !o.Success || !requiresPersistBeforeExpose(o) {
+			continue
+		}
+		markUnpersistedEvidenceCancelled(inputs.Updater, o.FilePath, cause)
+		if skipped == nil {
+			skipped = make(map[string]bool)
+		}
+		skipped[o.FilePath] = true
+	}
+	return skipped
+}
+
+func classifyFileScrapeError(err error) (errMsg, errorCode string, errorScrapers []string) {
 	if err == nil {
-		return "", string(models.ScraperErrorKindUnknown)
+		return "", string(models.ScraperErrorKindUnknown), nil
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return scrapeTimeoutMessage, string(models.ScraperErrorKindUnavailable)
+		return scrapeTimeoutMessage, string(models.ScraperErrorKindUnavailable), nil
 	}
 	if errors.Is(err, context.Canceled) {
-		return "scrape canceled", string(models.ScraperErrorKindUnavailable)
+		return "scrape canceled", string(models.ScraperErrorKindUnavailable), nil
 	}
 	if se, ok := models.AsScraperError(err); ok {
 		code := string(se.Kind)
@@ -746,7 +755,10 @@ func classifyFileScrapeError(err error) (errMsg, errorCode string) {
 		if strings.TrimSpace(msg) == "" {
 			msg = err.Error()
 		}
-		return msg, code
+		if name := strings.TrimSpace(se.Scraper); name != "" {
+			errorScrapers = []string{name}
+		}
+		return msg, code, errorScrapers
 	}
-	return err.Error(), string(models.ScraperErrorKindUnknown)
+	return err.Error(), string(models.ScraperErrorKindUnknown), nil
 }

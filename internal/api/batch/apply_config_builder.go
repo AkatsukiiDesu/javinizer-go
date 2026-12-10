@@ -23,7 +23,6 @@ import (
 // parse request → call builder → launch. Builder is testable without gin.
 func resolveOrganizeApplyConfig(
 	snap *core.RuntimeSnapshot,
-	factory worker.BatchJobFactoryInterface,
 	job worker.BatchJobInterface,
 	req contracts.OrganizeRequest,
 ) (worker.ApplyPhaseConfig, error) {
@@ -119,8 +118,8 @@ func resolveOrganizeApplyConfig(
 		}
 	}
 	logging.Infof("Organize job %s: copy_only=%v operation_mode=%q link_mode=%q destination=%q", job.GetID(), req.CopyOnly, operationInput, req.LinkMode, destination)
-	applyOpts := factory.NewApplyConfig(
-		workflow.OrganizeOptions{
+	applyOpts := worker.ApplyPhaseConfig{
+		OrganizeOptions: workflow.OrganizeOptions{
 			VideoCollisionPolicy:    videoPolicy,
 			VideoCollisionDecisions: decisions,
 			VideoCollisionScope:     job.GetID(),
@@ -130,9 +129,9 @@ func resolveOrganizeApplyConfig(
 			ForceRenameFile:         forceRenameFile,
 			Skip:                    !effectiveMode.RequiresOrganize(),
 		},
-		workflow.MergeOptions{ForceOverwrite: true},
-		destination,
-	)
+		MergeOptions: workflow.MergeOptions{ForceOverwrite: true},
+		Destination:  destination,
+	}
 	applyOpts.OrganizeOptions.VideoCollisionSelectedSources = map[string]bool{}
 	if jobStatus != nil {
 		for source := range jobStatus.Results {
@@ -168,7 +167,6 @@ func resolveOrganizeApplyConfig(
 		skippedCount.Add(1)
 		sink(stampJobCountsForApply(&websocket.ProgressMessage{JobID: job.GetID(), FilePath: filePath, Status: websocket.ProgressStatus("skipped"), Progress: 100}, job, applyGenerationRef))
 	}
-	applyOpts.PostApplyFunc = makeOrganizePostApplyAuditHook(deps, job, applyGenerationRef)
 
 	return applyOpts, nil
 }
@@ -178,11 +176,9 @@ func resolveOrganizeApplyConfig(
 // parse request → call builder → launch. Builder is testable without gin.
 func resolveUpdateApplyConfig(
 	snap *core.RuntimeSnapshot,
-	factory worker.BatchJobFactoryInterface,
 	job worker.BatchJobInterface,
 	req contracts.UpdateRequest,
 ) (worker.ApplyPhaseConfig, error) {
-	deps := snap.RT().Deps()
 	var applyOpts worker.ApplyPhaseConfig
 	status := job.GetStatus()
 	if status != nil && status.ApplyPlan != nil {
@@ -201,7 +197,10 @@ func resolveUpdateApplyConfig(
 		mergeOpts := legacyMergeOptions(effective.Plan)
 		mergeOpts.ForceOverwrite = effective.MergeOverride == applyplan.MergeOverrideForceOverwrite
 		mergeOpts.PreserveNFO = effective.MergeOverride == applyplan.MergeOverridePreserveNFO
-		applyOpts = factory.NewApplyConfig(workflow.OrganizeOptions{Skip: true}, mergeOpts, "")
+		applyOpts = worker.ApplyPhaseConfig{
+			OrganizeOptions: workflow.OrganizeOptions{Skip: true},
+			MergeOptions:    mergeOpts,
+		}
 		applyOpts.GenerateNFO = !projection.SkipNFO
 		applyOpts.ForceNFO = !projection.SkipNFO
 		applyOpts.Download = !projection.SkipDownload
@@ -255,30 +254,28 @@ func resolveUpdateApplyConfig(
 		if seamErr != nil {
 			return worker.ApplyPhaseConfig{}, seamErr
 		}
-		applyOpts = factory.NewApplyConfig(
-			workflow.OrganizeOptions{Skip: true},
-			workflow.MergeOptions{
+		applyOpts = worker.ApplyPhaseConfig{
+			OrganizeOptions: workflow.OrganizeOptions{Skip: true},
+			MergeOptions: workflow.MergeOptions{
 				ForceOverwrite: forceOverwrite,
 				PreserveNFO:    preserveNFO,
 				ScalarStrategy: resolvedUpdate.ScalarStrategy,
 				ArrayStrategy:  resolvedUpdate.ArrayStrategy,
-			}, "",
-		)
+			},
+		}
 		applyOpts.GenerateNFO = !skipNFO
 		applyOpts.Download = !skipDownload
 		applyOpts.OverwriteExistingMedia = overwriteExistingMedia
 	}
 	applyOpts.RetryFilePaths = append([]string(nil), req.RetryFilePaths...)
 	applyOpts.ExpectedApplyGeneration = req.ExpectedApplyGeneration
-	applyGenerationRef := wireApplyProgressCallbacks(&applyOpts, job, true /* isUpdate */, newOrganizeBroadcastSink(snap.RT()))
-	applyOpts.PostApplyFunc = makeUpdatePostApplyAuditHook(deps, job, applyGenerationRef)
+	wireApplyProgressCallbacks(&applyOpts, job, true /* isUpdate */, newOrganizeBroadcastSink(snap.RT()))
 
 	return applyOpts, nil
 }
 
 // wireApplyProgressCallbacks gives each config its own generation reference and
-// shares it with every progress callback. Callers use the returned reference for
-// their endpoint-specific audit hook so both paths retain the same generation.
+// shares it with every progress callback.
 func wireApplyProgressCallbacks(applyOpts *worker.ApplyPhaseConfig, job worker.BatchJobInterface, isUpdate bool, sink progressSink) *uint64 {
 	generationRef := new(uint64)
 	applyOpts.ApplyGenerationRef = generationRef
@@ -330,12 +327,11 @@ func stampJobCounts(msg *websocket.ProgressMessage, job worker.BatchJobInterface
 	if msg == nil || job == nil {
 		return msg
 	}
-	if status := job.GetStatus(); status != nil {
-		msg.TotalFiles = status.TotalFiles
-		msg.Completed = status.Completed
-		msg.Failed = status.Failed
-		msg.ApplyGeneration = status.ApplyGeneration
-	}
+	counts := job.GetProgressCounts()
+	msg.TotalFiles = counts.TotalFiles
+	msg.Completed = counts.Completed
+	msg.Failed = counts.Failed
+	msg.ApplyGeneration = counts.ApplyGeneration
 	return msg
 }
 
@@ -386,12 +382,10 @@ func makeOrganizeFileOrganizedBroadcaster(job worker.BatchJobInterface, isUpdate
 	return func(filePath string) {
 		fileStatus := status
 		recoveryWarning := ""
-		if snapshot := job.GetStatus(); snapshot != nil {
-			if result := snapshot.Results[filePath]; result != nil {
-				recoveryWarning = result.RecoveryWarning
-				if result.VideoOutcome == "replaced" {
-					fileStatus = websocket.ProgressStatus("replaced")
-				}
+		if result, err := job.GetMovieResult(filePath); err == nil && result != nil {
+			recoveryWarning = result.RecoveryWarning
+			if result.VideoOutcome == "replaced" {
+				fileStatus = websocket.ProgressStatus("replaced")
 			}
 		}
 		sink(stampJobCountsForApply(&websocket.ProgressMessage{

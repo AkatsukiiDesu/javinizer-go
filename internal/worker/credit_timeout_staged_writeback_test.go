@@ -41,6 +41,10 @@ func (u *blockedCleanupUpdater) AtomicUpdateFileResultWithProvenanceAfter(path s
 }
 
 func TestApplyFailureWritebackDiscardsExpiredTransaction(t *testing.T) {
+	origTimeout := applyFailureWritebackTimeout
+	applyFailureWritebackTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { applyFailureWritebackTimeout = origTimeout })
+
 	for _, mode := range []string{"before-store-lock", "after-prepare"} {
 		t.Run(mode, func(t *testing.T) {
 			inputs, store, db, path := newFailureWritebackFixture(t)
@@ -168,16 +172,18 @@ func TestApplyFailureWritebackDoesNotInvertDatabaseStoreLocks(t *testing.T) {
 	}
 }
 
-// An older updater is still usable without a DB fence, but must never be used
-// as an unfenced fallback for a persisted movie's detached cleanup.
-type legacyCleanupUpdater struct{ resultstore.ResultUpdater }
+type failingStagedCleanupUpdater struct{ resultstore.Store }
+
+func (failingStagedCleanupUpdater) AtomicUpdateFileResultWithProvenanceAfter(string, func(func() error) error, func(*resultstore.MovieResult, *resultstore.ProvenanceData) (*resultstore.MovieResult, *resultstore.ProvenanceData, error)) error {
+	return errors.New("staged publication failed")
+}
 
 func TestApplyFailureWritebackUnsupportedAndMissingRowsFailClosed(t *testing.T) {
-	for _, mode := range []string{"unsupported", "missing-row"} {
+	for _, mode := range []string{"staging-error", "missing-row"} {
 		t.Run(mode, func(t *testing.T) {
 			inputs, store, _, path := newFailureWritebackFixture(t)
-			if mode == "unsupported" {
-				inputs.Updater = &legacyCleanupUpdater{ResultUpdater: store}
+			if mode == "staging-error" {
+				inputs.Updater = failingStagedCleanupUpdater{Store: store}
 			} else {
 				store.LoadResultsRaw(nil, nil)
 			}

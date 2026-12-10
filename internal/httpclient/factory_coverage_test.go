@@ -1,7 +1,6 @@
 package httpclient
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -51,43 +50,28 @@ func TestResolveMediaReferer_NoSchemeNoReferer(t *testing.T) {
 	assert.Equal(t, "", ResolveMediaReferer("notaurl", ""))
 }
 
-func TestBuildClient_Error(t *testing.T) {
-	b := newScraperClientBuilder()
-	b.config.retryCount = 0
-	client, err := b.BuildClient()
+func TestBuildScraperClient_ZeroRetryDefaults(t *testing.T) {
+	res, err := BuildScraperClient(&models.ScraperSettings{}, nil, models.FlareSolverrConfig{})
 	require.NoError(t, err)
-	require.NotNil(t, client)
+	require.NotNil(t, res)
+	require.NotNil(t, res.Client)
+	assert.Nil(t, res.FlareSolverr)
+	assert.NotNil(t, res.ProxyProfile)
 }
 
-func TestBuildWithFlareSolverr_Error(t *testing.T) {
-	b := newScraperClientBuilder()
-	client, fs, err := b.BuildWithFlareSolverr()
-	require.NoError(t, err)
-	require.NotNil(t, client)
-	assert.Nil(t, fs)
-}
-
-func TestBuildWithProxy_ReturnsProfile(t *testing.T) {
-	proxy := models.ProxyConfig{
+func TestBuildScraperClient_ReturnsProxyProfile(t *testing.T) {
+	proxy := &models.ProxyConfig{
 		Enabled:        true,
 		Profiles:       map[string]models.ProxyProfile{"default": {URL: "http://proxy:8080"}},
 		DefaultProfile: "default",
 	}
-	b := newScraperClientBuilder().Apply(withGlobalProxy(proxy))
-	client, profile, err := b.BuildWithProxy()
+	res, err := BuildScraperClient(nil, proxy, models.FlareSolverrConfig{})
 	require.NoError(t, err)
-	require.NotNil(t, client)
-	require.NotNil(t, profile)
-	assert.Equal(t, "http://proxy:8080", profile.URL)
-}
-
-func TestBuildWithProxy_NoProxy(t *testing.T) {
-	b := newScraperClientBuilder()
-	client, profile, err := b.BuildWithProxy()
-	require.NoError(t, err)
-	require.NotNil(t, client)
-	// No proxy configured: profile is non-nil but has empty URL
-	assert.NotNil(t, profile)
+	require.NotNil(t, res)
+	require.NotNil(t, res.Client)
+	require.NotNil(t, res.ProxyProfile)
+	assert.True(t, res.ProxyEnabled)
+	assert.Equal(t, "http://proxy:8080", res.ProxyProfile.URL)
 }
 
 func TestInitScraperClient_WithProxyEnabled(t *testing.T) {
@@ -153,51 +137,6 @@ func TestInitScraperClient_InvalidProxyFallback(t *testing.T) {
 	result := InitScraperClient(settings, nil, models.FlareSolverrConfig{})
 	require.NotNil(t, result)
 	require.NotNil(t, result.Client)
-}
-
-func TestFlareSolverr_ResolveURL_PersistentSessionRetry(t *testing.T) {
-	callCount := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		callCount++
-		var reqBody map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
-			w.WriteHeader(500)
-			return
-		}
-		cmd, _ := reqBody["cmd"].(string)
-		switch cmd {
-		case "sessions.create":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"status":"ok","session":"test-session"}`))
-		case "request.get":
-			if callCount <= 2 {
-				// First request with session fails
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"status":"error","message":"session expired"}`))
-			} else {
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"status":"ok","solution":{"response":"<html>content</html>","cookies":[]}}`))
-			}
-		case "sessions.destroy":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"status":"ok"}`))
-		default:
-			w.WriteHeader(400)
-		}
-	}))
-	defer server.Close()
-
-	fs, err := newFlareSolverr(&models.FlareSolverrConfig{
-		URL:        server.URL,
-		Timeout:    30,
-		MaxRetries: 3,
-	})
-	require.NoError(t, err)
-
-	html, cookies, err := fs.ResolveURL("https://example.com")
-	require.NoError(t, err)
-	assert.Equal(t, "<html>content</html>", html)
-	assert.Empty(t, cookies)
 }
 
 func TestFlareSolverr_DestroySession_APIError(t *testing.T) {

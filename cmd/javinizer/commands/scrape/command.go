@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/spf13/cobra"
+
 	"github.com/javinizer/javinizer-go/internal/catalogname"
 	"github.com/javinizer/javinizer-go/internal/commandutil"
 	"github.com/javinizer/javinizer-go/internal/config"
@@ -15,10 +17,10 @@ import (
 	"github.com/javinizer/javinizer-go/internal/logging"
 	"github.com/javinizer/javinizer-go/internal/models"
 	"github.com/javinizer/javinizer-go/internal/panicutil"
+	"github.com/javinizer/javinizer-go/internal/profile"
 	"github.com/javinizer/javinizer-go/internal/scrape"
 	"github.com/javinizer/javinizer-go/internal/timeout"
 	"github.com/javinizer/javinizer-go/internal/workflow"
-	"github.com/spf13/cobra"
 )
 
 const jsonOutput = "json"
@@ -29,14 +31,21 @@ var (
 	marshalScraperResult   = json.Marshal
 )
 
-// NewCommand creates the scrape CLI subcommand that fetches metadata for a single movie ID.
+// NewCommand creates the scrape CLI subcommand that fetches metadata for one or more movie IDs.
 func NewCommand() *cobra.Command {
 	scrapeCmd := &cobra.Command{
-		Use:   "scrape [id]",
-		Short: "Scrape metadata for a movie ID",
+		Use:   "scrape [id|file]...",
+		Short: "Scrape metadata for one or more movie IDs",
+		Long: `Scrape metadata for one or more movie IDs from arguments, a comma-separated list, or an input file.
+
+Examples:
+  javinizer scrape IPX-535
+  javinizer scrape "IPZZ-123, SSIS-123, ABW-123"
+  javinizer scrape IPZZ-123 SSIS-123 ABW-123
+  javinizer scrape ids.txt`,
 		Args: func(cmd *cobra.Command, args []string) error {
-			if len(args) != 1 {
-				if requestedJSONOutput(cmd) {
+			if requestedJSONOutput(cmd) {
+				if len(args) != 1 {
 					cmd.SilenceUsage = true
 					cmd.SilenceErrors = true
 					message := "exactly 1 argument (movie ID) is required"
@@ -46,12 +55,15 @@ func NewCommand() *cobra.Command {
 					writeJSONError(cmd, unknownErrorEnvelope(message))
 					return ErrJSONExit
 				}
-				return fmt.Errorf("accepts 1 arg(s), received %d", len(args))
+				return nil
+			}
+			if len(args) < 1 {
+				return fmt.Errorf("requires at least 1 arg(s), only received 0")
 			}
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			configFile, _ := cmd.Flags().GetString("config")
+			configFile := commandutil.ResolveConfigPath(cmd)
 			return runScrape(cmd, args, configFile)
 		},
 	}
@@ -77,6 +89,7 @@ func NewCommand() *cobra.Command {
 	scrapeCmd.Flags().Bool("no-actress-db", false, "Disable actress database lookup (overrides config)")
 	scrapeCmd.Flags().Bool("genre-replacement", false, "Enable genre replacement (overrides config)")
 	scrapeCmd.Flags().Bool("no-genre-replacement", false, "Disable genre replacement (overrides config)")
+	scrapeCmd.Flags().String("profile", "", "Profile name, slug, or ID to apply")
 	return scrapeCmd
 }
 
@@ -96,6 +109,7 @@ func malformedValueFlag(args []string) string {
 		"--browser-timeout": {},
 		"--config":          {},
 		"--catalog-names":   {},
+		"--profile":         {},
 	}
 	for i, arg := range args {
 		if _, ok := requiresValue[arg]; !ok {
@@ -174,6 +188,14 @@ func ApplyFlagOverrides(cmd *cobra.Command, cfg *config.Config) {
 	}
 }
 
+// BatchItemResult holds the scrape outcome for a single movie ID in a multi-ID scrape.
+type BatchItemResult struct {
+	ID             string
+	Movie          *models.Movie
+	ScraperResults []*models.ScraperResult
+	Err            error
+}
+
 // Run executes the scrape command business logic and returns the scraped movie and results.
 // Exported for testing — allows testing business logic without console output.
 func Run(ctx context.Context, cmd *cobra.Command, args []string, configFile string, deps *commandutil.CoreDeps) (movie *models.Movie, results []*models.ScraperResult, err error) {
@@ -184,50 +206,80 @@ func Run(ctx context.Context, cmd *cobra.Command, args []string, configFile stri
 	}()
 
 	id := args[0]
-	cfg, err := commandutil.LoadCLIConfig(configFile, "invalid configuration after CLI overrides", func(cfg *config.Config) {
-		ApplyFlagOverrides(cmd, cfg)
-	})
+	prof, wf, cleanup, err := openScrapeWorkflow(ctx, cmd, configFile, deps)
 	if err != nil {
 		return nil, nil, err
 	}
+	defer cleanup()
 
-	var ownDeps bool
-	var wf workflow.WorkflowInterface
+	forceRefresh, _ := cmd.Flags().GetBool("force")
+	scrapersFlag := effectiveScrapeScrapers(cmd, prof)
+	return scrapeSingleID(ctx, wf, id, forceRefresh, scrapersFlag)
+}
+
+// RunBatch executes the scrape command for multiple movie IDs sharing a single
+// configuration load and dependency lifecycle. Exported for testing.
+func RunBatch(ctx context.Context, cmd *cobra.Command, ids []string, configFile string, deps *commandutil.CoreDeps) ([]BatchItemResult, error) {
+	return runScrapeBatch(ctx, cmd, ids, configFile, deps, nil)
+}
+
+func effectiveScrapeScrapers(cmd *cobra.Command, prof *profile.Profile) []string {
+	scrapersFlag, _ := cmd.Flags().GetStringSlice("scrapers")
+	if !cmd.Flags().Changed("scrapers") && len(scrapersFlag) == 0 && prof != nil && len(prof.SelectedScrapers) > 0 {
+		return append([]string(nil), prof.SelectedScrapers...)
+	}
+	return scrapersFlag
+}
+
+func openScrapeWorkflow(ctx context.Context, cmd *cobra.Command, configFile string, deps *commandutil.CoreDeps) (*profile.Profile, workflow.WorkflowInterface, func(), error) {
+	configFile = commandutil.ResolveConfigFile(cmd, configFile)
+	profileKey, _ := cmd.Flags().GetString("profile")
+	applyFlags := func(cfg *config.Config) {
+		ApplyFlagOverrides(cmd, cfg)
+	}
+
+	var cfg *config.Config
+	var prof *profile.Profile
+	var err error
+	if deps != nil && deps.DB != nil && strings.TrimSpace(profileKey) != "" {
+		baseCfg, loadErr := config.LoadOrCreate(configFile)
+		if loadErr != nil {
+			return nil, nil, nil, fmt.Errorf("failed to load config: %w", loadErr)
+		}
+		config.ApplyEnvironmentOverrides(baseCfg)
+		prof, err = commandutil.LoadProfileByKeyWithDB(ctx, deps.DB, profileKey)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		cfg, _, err = commandutil.ResolveEffectiveConfig(baseCfg, prof, applyFlags, "invalid configuration after CLI overrides")
+	} else {
+		cfg, prof, err = commandutil.ResolveCLIConfigWithProfile(ctx, configFile, "invalid configuration after CLI overrides", profileKey, applyFlags)
+	}
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
 	if deps == nil {
 		bs, bootstrapErr := commandutil.BootstrapScrapeOnly(cfg)
 		if bootstrapErr != nil {
-			return nil, nil, fmt.Errorf("failed to bootstrap: %w", bootstrapErr)
+			return nil, nil, nil, fmt.Errorf("failed to bootstrap: %w", bootstrapErr)
 		}
-		deps = bs.CoreDeps
-		wf = bs.Workflow
-		ownDeps = true
-	} else {
-		_, wf, err = workflow.NewScrapeOnlyWorkflowFromRepos(cfg, deps.ScraperRegistry, deps.DB.Repositories())
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to create factory config: %w", err)
-		}
-	}
-	if ownDeps {
-		defer func() { _ = deps.Close() }()
+		return prof, bs.Workflow, func() { _ = bs.Close() }, nil
 	}
 
-	forceRefresh, _ := cmd.Flags().GetBool("force")
-	scrapersFlag, _ := cmd.Flags().GetStringSlice("scrapers")
-	scrapeCtx := ctx
-	if cfg.Scrapers.RequestTimeoutSeconds > 0 {
-		resolved := timeout.FromConfig("scrapers.request_timeout_seconds", cfg.Scrapers.RequestTimeoutSeconds, 0)
-		var cancel context.CancelFunc
-		scrapeCtx, cancel = context.WithTimeout(ctx, resolved.Duration)
-		defer cancel()
+	_, wf, err := workflow.NewScrapeOnlyWorkflowFromRepos(cfg, deps.ScraperRegistry, deps.DB.Repositories())
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to create factory config: %w", err)
 	}
-	result, _, err := wf.Scrape(scrapeCtx, scrape.ScrapeCmd{
+	return prof, wf, func() {}, nil
+}
+
+func scrapeSingleID(ctx context.Context, wf workflow.WorkflowInterface, id string, forceRefresh bool, scrapersFlag []string) (*models.Movie, []*models.ScraperResult, error) {
+	result, _, err := wf.Scrape(ctx, scrape.ScrapeCmd{
 		MovieID:          id,
 		ForceRefresh:     forceRefresh,
 		SelectedScrapers: scrapersFlag,
 	})
-	if scrapeCtx.Err() != nil {
-		return nil, nil, fmt.Errorf("scrape timed out")
-	}
 	if err != nil {
 		if result != nil && result.Movie != nil {
 			return result.Movie, result.ScraperResults, err
@@ -244,6 +296,44 @@ func Run(ctx context.Context, cmd *cobra.Command, args []string, configFile stri
 	return result.Movie, result.ScraperResults, nil
 }
 
+func runScrapeBatch(ctx context.Context, cmd *cobra.Command, ids []string, configFile string, deps *commandutil.CoreDeps, onItem func(BatchItemResult)) (items []BatchItemResult, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = panicutil.HandleRecoverWithStack(r)
+		}
+	}()
+
+	prof, wf, cleanup, err := openScrapeWorkflow(ctx, cmd, configFile, deps)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	forceRefresh, _ := cmd.Flags().GetBool("force")
+	scrapersFlag := effectiveScrapeScrapers(cmd, prof)
+	items = make([]BatchItemResult, 0, len(ids))
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return items, fmt.Errorf("scrape canceled: %w", ctx.Err())
+		}
+		movie, results, scrapeErr := scrapeSingleID(ctx, wf, id, forceRefresh, scrapersFlag)
+		if ctx.Err() != nil {
+			return items, fmt.Errorf("scrape canceled: %w", ctx.Err())
+		}
+		item := BatchItemResult{
+			ID:             id,
+			Movie:          movie,
+			ScraperResults: results,
+			Err:            scrapeErr,
+		}
+		items = append(items, item)
+		if onItem != nil {
+			onItem(item)
+		}
+	}
+	return items, nil
+}
+
 func runScrape(cmd *cobra.Command, args []string, configFile string) error {
 	outputFlag, _ := cmd.Flags().GetString("output")
 	if outputFlag == jsonOutput {
@@ -255,11 +345,37 @@ func runScrape(cmd *cobra.Command, args []string, configFile string) error {
 	if cmd.Flags().Changed("catalog-names") {
 		return fmt.Errorf("--catalog-names requires --output json and --scrapers javlibrary")
 	}
-	movie, results, err := Run(cmd.Context(), cmd, args, configFile, nil)
+
+	ids, err := resolveScrapeIDs(args)
 	if err != nil {
 		return err
 	}
-	formatter.WriteMovie(cmd.OutOrStdout(), movie, results)
+	if len(ids) == 1 {
+		movie, results, runErr := Run(cmd.Context(), cmd, ids, configFile, nil)
+		if runErr != nil {
+			return runErr
+		}
+		formatter.WriteMovie(cmd.OutOrStdout(), movie, results)
+		return nil
+	}
+
+	var succeeded, failed int
+	_, err = runScrapeBatch(cmd.Context(), cmd, ids, configFile, nil, func(item BatchItemResult) {
+		if item.Err != nil {
+			failed++
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Error scraping %s: %v\n", item.ID, item.Err)
+			return
+		}
+		succeeded++
+		formatter.WriteMovie(cmd.OutOrStdout(), item.Movie, item.ScraperResults)
+	})
+	if err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "\nScraped %d/%d movies (%d failed)\n", succeeded, len(ids), failed)
+	if failed > 0 {
+		return fmt.Errorf("failed to scrape %d of %d movie(s)", failed, len(ids))
+	}
 	return nil
 }
 
@@ -287,12 +403,18 @@ func runScrapeJSON(cmd *cobra.Command, args []string, configFile string) error {
 			return ErrJSONExit
 		}
 	}
-	id := args[0]
-
-	// B3: Respect JAVINIZER_CONFIG env var like initConfig() does.
-	if envConfig := os.Getenv("JAVINIZER_CONFIG"); envConfig != "" {
-		configFile = envConfig
+	ids, err := resolveScrapeIDs(args)
+	if err != nil {
+		writeJSONError(cmd, unknownErrorEnvelope(err.Error()))
+		return ErrJSONExit
 	}
+	if len(ids) != 1 {
+		writeJSONError(cmd, unknownErrorEnvelope("json output supports only a single movie ID"))
+		return ErrJSONExit
+	}
+	id := ids[0]
+
+	configFile = commandutil.ResolveConfigFile(cmd, configFile)
 
 	// B1: Initialize logger to stderr-only before any code that might log,
 	// preventing stdout contamination of the JSON output.
@@ -306,7 +428,8 @@ func runScrapeJSON(cmd *cobra.Command, args []string, configFile string) error {
 		_ = logging.SetOutput(os.Stderr)
 	}
 
-	cfg, err := commandutil.LoadCLIConfig(configFile, "invalid configuration", func(cfg *config.Config) {
+	profileKey, _ := cmd.Flags().GetString("profile")
+	cfg, _, err := commandutil.ResolveCLIConfigWithProfile(cmd.Context(), configFile, "invalid configuration", profileKey, func(cfg *config.Config) {
 		ApplyFlagOverrides(cmd, cfg)
 	})
 	if err != nil {

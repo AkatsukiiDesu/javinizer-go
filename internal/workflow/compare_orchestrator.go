@@ -21,20 +21,17 @@ type compareOrchestrator interface {
 	Execute(ctx context.Context, cmd CompareCmd) (*CompareResult, error)
 }
 
-// compareOrchImpl owns the compare pipeline: parse NFO, scrape fresh, merge.
 type compareOrchImpl struct {
 	fs      afero.Fs
-	merger  nfo.NFOFieldMerger
 	scraper scrape.ScraperInterface
 	logger  logging.Logger
 }
 
 var _ compareOrchestrator = (*compareOrchImpl)(nil)
 
-func newCompareOrchestrator(fs afero.Fs, merger nfo.NFOFieldMerger, scraper scrape.ScraperInterface, logger logging.Logger) compareOrchestrator {
+func newCompareOrchestrator(fs afero.Fs, scraper scrape.ScraperInterface, logger logging.Logger) compareOrchestrator {
 	return &compareOrchImpl{
 		fs:      fs,
-		merger:  merger,
 		scraper: scraper,
 		logger:  logger,
 	}
@@ -96,6 +93,9 @@ func (o *compareOrchImpl) Execute(ctx context.Context, cmd CompareCmd) (*Compare
 		return nil, fmt.Errorf("%w for %s: %s", ErrScrapeFailed, cmd.MovieID, scrapeErr.Error())
 	}
 	if scrapeResult == nil || scrapeResult.Movie == nil {
+		if scrapeResult != nil && scrapeResult.FailureKind == models.ScraperErrorKindUnavailable {
+			return nil, fmt.Errorf("%w for %s", ErrScrapeUnavailable, cmd.MovieID)
+		}
 		return nil, fmt.Errorf("%w for %s", ErrScrapeNoResult, cmd.MovieID)
 	}
 	result.ScrapedData = scrapeResult.Movie

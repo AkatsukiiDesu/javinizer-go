@@ -5,17 +5,42 @@
 	import FormTextInput from '$lib/components/settings/FormTextInput.svelte';
 	import FormToggle from '$lib/components/settings/FormToggle.svelte';
 	import { FolderOutput, FolderOpen, FileText, FileEdit } from 'lucide-svelte';
+	import { commaListEqual, formatCommaList, parseCommaList } from '$lib/utils/comma-list';
+	import type { Snippet } from 'svelte';
 	import type { LinkMode, OperationMode, SettingsConfig } from '$lib/api/types';
 
 	interface Props {
 		config: SettingsConfig;
+		badgeText?: string;
+		headerActions?: Snippet;
 		selectClass?: string;
+		// Profiles cannot override link mode or replace tags, so hide them there.
+		profileMode?: boolean;
 	}
 
-	let { config, selectClass = '' }: Props = $props();
+	let { config, badgeText, headerActions, selectClass = '', profileMode = false }: Props = $props();
 
 	// An unset/legacy value behaves as "auto" on the backend (the default).
 	let linkMode: LinkMode = $derived((config?.output?.link_mode || 'auto') as LinkMode);
+
+	const DEFAULT_SUBTITLE_EXTENSIONS = ['.srt', '.ass', '.ssa', '.sub', '.vtt'];
+	let lastConfigRef: SettingsConfig | null = null;
+	let subtitleExtensionsDraft = $state('');
+	let replaceTagsDraft = $state('');
+
+	$effect(() => {
+		const cfg = config;
+		const configChanged = cfg !== lastConfigRef;
+		const external = cfg.output?.subtitle_extensions ?? DEFAULT_SUBTITLE_EXTENSIONS;
+		if (configChanged || !commaListEqual(parseCommaList(subtitleExtensionsDraft), external)) {
+			subtitleExtensionsDraft = formatCommaList(external);
+		}
+		const tags = cfg.output?.replace_existing_tags ?? [];
+		if (configChanged || !commaListEqual(parseCommaList(replaceTagsDraft), tags)) {
+			replaceTagsDraft = formatCommaList(tags);
+		}
+		lastConfigRef = cfg;
+	});
 
 	let effectiveMode: OperationMode = $derived(
 		(config?.output?.operation_mode || 'organize') as OperationMode
@@ -30,7 +55,7 @@
 	}
 </script>
 
-<SettingsSection title={m.settings_file_ops_title()} description={m.settings_file_ops_desc()} defaultExpanded={false}>
+<SettingsSection title={m.settings_file_ops_title()} description={m.settings_file_ops_desc()} defaultExpanded={false} {badgeText} {headerActions}>
 	<div class="space-y-3">
 		<h4 class="text-sm font-medium">{m.settings_file_ops_mode_heading()}</h4>
 		<p class="text-xs text-muted-foreground">{m.settings_file_ops_mode_desc()}</p>
@@ -83,36 +108,43 @@
 		}}
 	/>
 
-	<div>
-		<label class="block text-sm font-medium mb-2" for="file-ops-link-mode">{m.settings_file_ops_link_mode_label()}</label>
-		<select
-			id="file-ops-link-mode"
-			class={selectClass}
-			value={linkMode}
-			onchange={(e) => {
-				config.output.link_mode = e.currentTarget.value as LinkMode;
-			}}
-		>
-			<option value="auto">{m.settings_file_ops_link_mode_auto()}</option>
-			<option value="hard">{m.settings_file_ops_link_mode_hard()}</option>
-			<option value="soft">{m.settings_file_ops_link_mode_soft()}</option>
-			<option value="none">{m.settings_file_ops_link_mode_copy()}</option>
-		</select>
-		<p class="text-xs text-muted-foreground mt-1">{m.settings_file_ops_link_mode_desc()}</p>
-	</div>
+	{#if !profileMode}
+		<div>
+			<label class="block text-sm font-medium mb-2" for="file-ops-link-mode">{m.settings_file_ops_link_mode_label()}</label>
+			<select
+				id="file-ops-link-mode"
+				class={selectClass}
+				value={linkMode}
+				onchange={(e) => {
+					config.output.link_mode = e.currentTarget.value as LinkMode;
+				}}
+			>
+				<option value="auto">{m.settings_file_ops_link_mode_auto()}</option>
+				<option value="hard">{m.settings_file_ops_link_mode_hard()}</option>
+				<option value="soft">{m.settings_file_ops_link_mode_soft()}</option>
+				<option value="none">{m.settings_file_ops_link_mode_copy()}</option>
+			</select>
+			<p class="text-xs text-muted-foreground mt-1">{m.settings_file_ops_link_mode_desc()}</p>
+		</div>
+	{/if}
 
-	<FormTextInput
-		label={m.settings_file_ops_replace_tags_label()}
-		description={m.settings_file_ops_replace_tags_desc()}
-		value={config.output.replace_existing_tags?.join(', ') ?? ''}
-		placeholder="LTX"
-		onchange={(val) => {
-			config.output.replace_existing_tags = val
-				.split(',')
-				.map((s) => s.trim())
-				.filter((s) => s.length > 0);
-		}}
-	/>
+	{#if !profileMode}
+		<FormTextInput
+			label={m.settings_file_ops_replace_tags_label()}
+			description={m.settings_file_ops_replace_tags_desc()}
+			value={replaceTagsDraft}
+			placeholder="LTX"
+			onchange={(val) => {
+				replaceTagsDraft = val;
+				config.output.replace_existing_tags = parseCommaList(val);
+			}}
+			onblur={(val) => {
+				const parsed = parseCommaList(val);
+				config.output.replace_existing_tags = parsed;
+				replaceTagsDraft = formatCommaList(parsed);
+			}}
+		/>
+	{/if}
 
 	<SettingsSubsection title={m.settings_file_ops_revert_subsection()}>
 		<FormToggle
@@ -138,13 +170,16 @@
 		<FormTextInput
 			label={m.settings_file_ops_subtitle_ext_label()}
 			description={m.settings_file_ops_subtitle_ext_desc()}
-			value={config.output.subtitle_extensions?.join(', ') ?? '.srt, .ass, .ssa, .sub, .vtt'}
+			value={subtitleExtensionsDraft}
 			placeholder=".srt, .ass, .ssa, .sub, .vtt"
 			onchange={(val) => {
-				config.output.subtitle_extensions = val
-					.split(',')
-					.map((s) => s.trim())
-					.filter((s) => s.length > 0);
+				subtitleExtensionsDraft = val;
+				config.output.subtitle_extensions = parseCommaList(val);
+			}}
+			onblur={(val) => {
+				const parsed = parseCommaList(val);
+				config.output.subtitle_extensions = parsed;
+				subtitleExtensionsDraft = formatCommaList(parsed);
 			}}
 		/>
 	</SettingsSubsection>
