@@ -314,7 +314,7 @@ jobs:
         flags: unittests
         name: codecov-javinizer
         token: ${{ secrets.CODECOV_TOKEN }}
-        fail_ci_if_error: true
+        fail_ci_if_error: ${{ github.repository == 'javinizer/javinizer-go' }}
         verbose: true
 
     - name: Archive coverage report
@@ -429,7 +429,7 @@ jobs:
         flags: unittests
         name: codecov-primary-undo-linux-subprocess
         token: ${{ secrets.CODECOV_TOKEN }}
-        fail_ci_if_error: true
+        fail_ci_if_error: ${{ github.repository == 'javinizer/javinizer-go' }}
         verbose: true
 
     - name: Verify production sync fixture refusal with real entry coverage
@@ -534,7 +534,7 @@ jobs:
         flags: unittests
         name: codecov-linux-contracts
         token: ${{ secrets.CODECOV_TOKEN }}
-        fail_ci_if_error: true
+        fail_ci_if_error: ${{ github.repository == 'javinizer/javinizer-go' }}
         verbose: true
 
   # Job 2: Race detector tests (concurrent code)
@@ -814,7 +814,7 @@ jobs:
         flags: unittests
         name: codecov-owned-console-windows
         token: ${{ secrets.CODECOV_TOKEN }}
-        fail_ci_if_error: true
+        fail_ci_if_error: ${{ github.repository == 'javinizer/javinizer-go' }}
         verbose: true
 
     - name: Require owned-console native admission
@@ -1068,7 +1068,7 @@ jobs:
         flags: unittests
         name: codecov-primary-undo-windows
         token: ${{ secrets.CODECOV_TOKEN }}
-        fail_ci_if_error: true
+        fail_ci_if_error: ${{ github.repository == 'javinizer/javinizer-go' }}
         verbose: true
 
     # Native before/after regression evidence for 85201f8:
@@ -1105,7 +1105,7 @@ jobs:
         flags: unittests
         name: codecov-javinizer-nfo-native-windows
         token: ${{ secrets.CODECOV_TOKEN }}
-        fail_ci_if_error: true
+        fail_ci_if_error: ${{ github.repository == 'javinizer/javinizer-go' }}
         verbose: true
 
     - name: Archive native Windows NFO regression evidence
@@ -1165,7 +1165,7 @@ jobs:
         flags: unittests
         name: codecov-r18devdump-windows
         token: ${{ secrets.CODECOV_TOKEN }}
-        fail_ci_if_error: true
+        fail_ci_if_error: ${{ github.repository == 'javinizer/javinizer-go' }}
         verbose: true
 
     - name: Archive native Windows dump replacement proof
@@ -1483,7 +1483,7 @@ jobs:
         flags: unittests
         name: codecov-primary-undo-macos
         token: ${{ secrets.CODECOV_TOKEN }}
-        fail_ci_if_error: true
+        fail_ci_if_error: ${{ github.repository == 'javinizer/javinizer-go' }}
         verbose: true
 
   # Job 5: Frontend Tests
