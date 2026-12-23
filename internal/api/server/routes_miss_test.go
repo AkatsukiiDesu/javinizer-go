@@ -283,27 +283,27 @@ func TestAcceptsHTML_WithJSONOnly(t *testing.T) {
 
 func TestIsSameOrigin_EmptyOrigin(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/test", nil)
-	result := isSameOrigin("", req)
+	result := isSameOrigin("", req, nil)
 	assert.True(t, result, "empty origin should be same-origin")
 }
 
 func TestIsSameOrigin_InvalidOrigin(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/test", nil)
-	result := isSameOrigin("://invalid", req)
+	result := isSameOrigin("://invalid", req, nil)
 	assert.False(t, result, "invalid origin URL should not be same-origin")
 }
 
 func TestIsSameOrigin_SameHostPort(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/test", nil)
 	req.Host = "localhost:8080"
-	result := isSameOrigin("http://localhost:8080", req)
+	result := isSameOrigin("http://localhost:8080", req, nil)
 	assert.True(t, result)
 }
 
 func TestIsSameOrigin_DifferentPort(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/test", nil)
 	req.Host = "localhost:9090"
-	result := isSameOrigin("http://localhost:8080", req)
+	result := isSameOrigin("http://localhost:8080", req, nil)
 	assert.False(t, result)
 }
 
@@ -311,7 +311,7 @@ func TestIsSameOrigin_HttpsDefaultPort(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/test", nil)
 	req.Host = "example.com"
 	// Can't easily set TLS in httptest, but we can test the non-TLS path
-	result := isSameOrigin("http://example.com", req)
+	result := isSameOrigin("http://example.com", req, nil)
 	assert.True(t, result)
 }
 

@@ -11,7 +11,7 @@ import (
 )
 
 func TestLLMTranslationPromptsExactEncodingContract(t *testing.T) {
-	const system = "You are a translation engine. Translate each input item to the requested target language. Preserve order and return ONLY the indexed output markers in ascending order. Do not use JSON. Do not add commentary. Do not omit any index. Keep each translation on a single logical line; if needed, replace internal newlines with spaces. Source language: ja. Target language: en."
+	const system = "You are a translation engine. Translate each input item to the requested target language. Preserve order and return ONLY the indexed output markers in ascending order. Do not use JSON. Do not add commentary. Do not omit any index. Keep each translation on a single logical line; if needed, replace internal newlines with spaces. Write plain text without Markdown or LaTeX. Source language: ja. Target language: en."
 	for _, tc := range []struct {
 		name  string
 		texts []string

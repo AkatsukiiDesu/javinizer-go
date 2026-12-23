@@ -83,7 +83,7 @@ func TestIsSameOrigin_Uncovered(t *testing.T) {
 			if tt.scheme == "https" {
 				req.TLS = &tls.ConnectionState{}
 			}
-			result := isSameOrigin(tt.origin, req)
+			result := isSameOrigin(tt.origin, req, nil)
 			assert.Equal(t, tt.expect, result)
 		})
 	}

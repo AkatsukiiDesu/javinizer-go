@@ -24,6 +24,11 @@ import (
 	"github.com/javinizer/javinizer-go/internal/worker/resultstore"
 )
 
+const (
+	cancelDrainTimeout = 10 * time.Minute
+	cancelDrainPoll    = 250 * time.Millisecond
+)
+
 // batchScrape godoc
 // @Summary Batch scrape movies
 // @Description Scrape metadata for multiple movies in batch. Automatically discovers and includes all parts of multi-part files.
@@ -300,16 +305,17 @@ func cancelBatchJob(rt *core.APIRuntime) gin.HandlerFunc {
 			tempDir = snap.APIConfig().BatchConfig().TempDir
 		}
 
-		// Wait for the job to reach a terminal state before cleaning up temp posters.
-		// Cancel() only sets the cancelled flag and cancels the context — the job's
-		// scrape/apply goroutines may still be running and reading/writing poster files.
-		// Deleting the temp poster directory while they're active causes file-not-found
-		// errors or partial writes.
+		// Cancel() marks the job cancelled (closing Done) at once, while its workers
+		// may still be reading and writing posters. The phase marker is cleared only
+		// after their last write, so wait for that before deleting the files.
 		go func() {
-			select {
-			case <-job.Done():
-			case <-time.After(5 * time.Second):
-				logging.Warnf("CancelJob: timed out waiting for job %s to finish, proceeding with cleanup", job.GetID())
+			deadline := time.Now().Add(cancelDrainTimeout)
+			for job.GetCurrentPhase() != "" {
+				if time.Now().After(deadline) {
+					logging.Warnf("CancelJob: job %s is still stopping, leaving its temp posters for job deletion", job.GetID())
+					return
+				}
+				time.Sleep(cancelDrainPoll)
 			}
 			cleanupJobTempPosters(deps.GetFs(), job.GetID(), tempDir)
 		}()

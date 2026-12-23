@@ -36,7 +36,7 @@ func buildJavinizerBinary(t *testing.T) string {
 		}
 		moduleRoot := strings.TrimSpace(string(rootOut))
 
-		f, err := os.CreateTemp("", "javinizer-e2e-*")
+		f, err := os.CreateTemp("", "javinizer-e2e-*.exe") // Windows only runs files with an executable extension
 		if err != nil {
 			binaryErr = err
 			return

@@ -23,6 +23,7 @@ type Service struct {
 	providers map[string]TranslatorProvider
 	randMu    sync.Mutex
 	rand      *rand.Rand // per-instance random source for retry jitter; protected by randMu
+	names     nameCache
 }
 
 // New constructs a translation Service from the given config and providers,
@@ -83,6 +84,7 @@ func fieldKey(f TranslationField) string {
 // Fields are captured as data, not closures, making the plan inspectable and testable.
 func (s *Service) BuildTranslationPlan(scraped *models.Movie, targetLang, sourceLang, sourceLabel string) TranslationPlan {
 	fields := s.cfg.Fields
+	source := newSourceResolver(scraped, sourceLang, targetLang)
 	var planFields []TranslationField
 
 	queue := func(fieldName, text string, idx int) {
@@ -98,34 +100,34 @@ func (s *Service) BuildTranslationPlan(scraped *models.Movie, targetLang, source
 	}
 
 	if fields.Title {
-		queue("title", scraped.Title, -1)
+		queue("title", source.title(fields.OriginalTitle), -1)
 	}
 	if fields.OriginalTitle {
-		queue("original_title", scraped.OriginalTitle, -1)
+		queue("original_title", source.scalar(scraped.OriginalTitle, func(t *models.MovieTranslation) string { return t.OriginalTitle }), -1)
 	}
 	if fields.Description {
-		queue("description", scraped.Description, -1)
+		queue("description", source.scalar(scraped.Description, func(t *models.MovieTranslation) string { return t.Description }), -1)
 	}
 	if fields.Director {
-		queue("director", scraped.Director, -1)
+		queue("director", source.scalar(scraped.Director, func(t *models.MovieTranslation) string { return t.Director }), -1)
 	}
 	if fields.Maker {
-		queue("maker", scraped.Maker, -1)
+		queue("maker", source.scalar(scraped.Maker, func(t *models.MovieTranslation) string { return t.Maker }), -1)
 	}
 	if fields.Label {
-		queue("label", scraped.Label, -1)
+		queue("label", source.scalar(scraped.Label, func(t *models.MovieTranslation) string { return t.Label }), -1)
 	}
 	if fields.Series {
-		queue("series", scraped.Series, -1)
+		queue("series", source.scalar(scraped.Series, func(t *models.MovieTranslation) string { return t.Series }), -1)
 	}
 	if fields.Genres {
 		for i := range scraped.Genres {
-			queue("genre", scraped.Genres[i].Name, i)
+			queue("genre", source.name(scraped.Genres[i].Name), i)
 		}
 	}
 	if fields.Actresses {
 		for i := range scraped.Actresses {
-			name := actressDisplayTitle(scraped.Actresses[i])
+			name := source.name(actressDisplayTitle(scraped.Actresses[i]))
 			if strings.TrimSpace(name) == "" {
 				continue
 			}
@@ -153,7 +155,7 @@ func ApplyPlan(scraped *models.Movie, plan TranslationPlan, results TranslationR
 		if !ok || strings.TrimSpace(translated) == "" {
 			logging.Debugf("Translation: empty result for %s (text length=%d), falling back to original", key, len(field.Text))
 			warnings = append(warnings, fmt.Sprintf("%s: empty translation, kept original", key))
-			translated = field.Text
+			continue
 		}
 
 		// Route to the correct field on scraped movie and translation record
@@ -285,19 +287,37 @@ func (s *Service) TranslateMovie(ctx context.Context, scraped *models.Movie, set
 	plan := s.BuildTranslationPlan(scraped, targetLang, sourceLang, sourceLabel)
 
 	if len(plan.Fields) == 0 {
+		if hasTranslation(scraped, targetLang) {
+			// Everything is already in the target language. Record the settings
+			// so later cache hits don't reconsider this movie.
+			return &TranslationOutput{Movie: &models.MovieTranslation{Language: targetLang, SettingsHash: settingsHash}}, "", "", nil
+		}
 		return &TranslationOutput{}, "", "", nil
 	}
 
-	// Dispatch batch translation
-	texts := make([]string, 0, len(plan.Fields))
+	// Reuse known names, then translate the rest in one request.
+	results := make(TranslationResultMap, len(plan.Fields))
+	var pending []TranslationField
+	var texts []string
 	for _, f := range plan.Fields {
+		if isNameField(f.FieldName) {
+			if known, ok := s.names.get(nameCacheKey{sourceLang, targetLang, f.Text}); ok {
+				results[fieldKey(f)] = known
+				continue
+			}
+		}
+		pending = append(pending, f)
 		texts = append(texts, f.Text)
 	}
 
 	provider := normalizeProvider(s.cfg.Provider)
 	mode := s.ProviderMode()
 
-	translatedTexts, err := s.translateTexts(ctx, sourceLang, targetLang, texts)
+	var translatedTexts []string
+	var err error
+	if len(texts) > 0 {
+		translatedTexts, err = s.translateTexts(ctx, sourceLang, targetLang, texts)
+	}
 	if err != nil {
 		logging.Debugf("Translation: translateTexts failed (provider=%s, texts=%d)", provider, len(texts))
 		code, message := classifyTranslationWarning(ctx, provider, mode, err)
@@ -307,14 +327,20 @@ func (s *Service) TranslateMovie(ctx context.Context, scraped *models.Movie, set
 		}
 		return nil, message, code, err
 	}
-	// Build result map and apply
-	results := make(TranslationResultMap, len(plan.Fields))
-	for i, f := range plan.Fields {
+	for i, f := range pending {
 		results[fieldKey(f)] = translatedTexts[i]
+		if isNameField(f.FieldName) && strings.TrimSpace(translatedTexts[i]) != "" {
+			s.names.put(nameCacheKey{sourceLang, targetLang, f.Text}, translatedTexts[i])
+		}
 	}
 
 	state := &translationState{}
 	warningDetail := ApplyPlan(scraped, plan, results, translatedRecord, state)
+
+	if warningDetail != "" {
+		// Without the hash the next cache hit tries the missing fields again.
+		translatedRecord.SettingsHash = ""
+	}
 
 	var warning string
 	var warningCode TranslationWarningCode
@@ -340,6 +366,15 @@ func (s *Service) ProviderMode() string {
 		return ""
 	}
 	return string(s.cfg.EffectiveGoogleMode())
+}
+
+func hasTranslation(movie *models.Movie, lang string) bool {
+	for i := range movie.Translations {
+		if normalizeLanguage(movie.Translations[i].Language) == lang {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeProvider(provider string) string {
@@ -388,6 +423,10 @@ func replaceActressName(actress *models.Actress, translated string) {
 
 const maxTranslationRetries = 3
 
+// transientBackoff is the first delay before retrying a server or connection
+// error; it doubles per attempt. A variable so tests don't have to wait.
+var transientBackoff = time.Second
+
 // translationResult holds translated texts and optional raw LLM output returned by a TranslatorProvider.
 type translationResult struct {
 	Texts  []string
@@ -430,12 +469,18 @@ func (s *Service) translateWithProvider(ctx context.Context, provider Translator
 		lastErr = err
 
 		if attempt < maxTranslationRetries {
-			if isRetryableError(err, result) {
+			transient := isTransientError(ctx, err)
+			if transient || isRetryableError(err, result) {
 				logging.Debugf("Translation: attempt %d/%d failed (%s), retrying...", attempt, maxTranslationRetries, safeErrorDetail(err))
 				expBackoff := math.Min(float64(100*time.Millisecond)*math.Pow(2, float64(attempt-1)), float64(2*time.Second))
 				s.randMu.Lock()
 				sleep := time.Duration(s.rand.Float64() * expBackoff) //nolint:gosec // non-crypto rand is fine for retry jitter
 				s.randMu.Unlock()
+				if transient {
+					// A server that is overloaded or still loading its model needs
+					// a real pause, unlike a malformed reply.
+					sleep += transientBackoff << (attempt - 1)
+				}
 				select {
 				case <-ctx.Done():
 					return nil, ctx.Err()
@@ -455,6 +500,26 @@ func (s *Service) translateWithProvider(ctx context.Context, provider Translator
 	// The positive retry limit guarantees an attempt. Every unsuccessful
 	// attempt assigns a non-nil error; successful attempts return above.
 	return nil, lastErr
+}
+
+// isTransientError reports whether the provider was temporarily unreachable,
+// overloaded or failing, so the same request may succeed shortly.
+func isTransientError(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	var te *translationError
+	if !errors.As(err, &te) {
+		return false
+	}
+	if te.Kind == TranslationErrorHTTPStatus {
+		switch te.StatusCode {
+		case 429, 500, 502, 503, 504:
+			return true
+		}
+		return false
+	}
+	return te.Transport
 }
 
 func isRetryableError(err error, result *translationResult) bool {

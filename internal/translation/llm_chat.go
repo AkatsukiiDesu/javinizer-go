@@ -42,7 +42,7 @@ type llmChatAdapter interface {
 }
 
 func buildLLMTranslationPrompts(sourceLang, targetLang string, texts []string) (string, string) {
-	systemPrompt := fmt.Sprintf("You are a translation engine. Translate each input item to the requested target language. Preserve order and return ONLY the indexed output markers in ascending order. Do not use JSON. Do not add commentary. Do not omit any index. Keep each translation on a single logical line; if needed, replace internal newlines with spaces. Source language: %s. Target language: %s.", sourceLang, targetLang)
+	systemPrompt := fmt.Sprintf("You are a translation engine. Translate each input item to the requested target language. Preserve order and return ONLY the indexed output markers in ascending order. Do not use JSON. Do not add commentary. Do not omit any index. Keep each translation on a single logical line; if needed, replace internal newlines with spaces. Write plain text without Markdown or LaTeX. Source language: %s. Target language: %s.", sourceLang, targetLang)
 
 	payloadBytes, _ := json.Marshal(texts)
 
@@ -106,8 +106,9 @@ func executeTranslationRequest(httpClient httpclient.HTTPClient, req *http.Reque
 	if err != nil {
 		logging.Debugf("Translation (%s): request failed after %v", provider, time.Since(start))
 		return nil, &translationError{
-			Kind:    TranslationErrorProvider,
-			Message: fmt.Sprintf("%s translation request failed", provider),
+			Kind:      TranslationErrorProvider,
+			Message:   fmt.Sprintf("%s translation request failed", provider),
+			Transport: true,
 		}
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -116,8 +117,9 @@ func executeTranslationRequest(httpClient httpclient.HTTPClient, req *http.Reque
 	if err != nil {
 		logging.Debugf("Translation (%s): response read failed after %v", provider, time.Since(start))
 		return nil, &translationError{
-			Kind:    TranslationErrorProvider,
-			Message: fmt.Sprintf("%s translation response read failed", provider),
+			Kind:      TranslationErrorProvider,
+			Message:   fmt.Sprintf("%s translation response read failed", provider),
+			Transport: true,
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

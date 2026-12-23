@@ -184,7 +184,7 @@ func TestForceOverwriteAudit_PublishBound_CopyLaneWindow(t *testing.T) {
 			require.True(t, res.Moved)
 			require.Len(t, res.Warnings, 1,
 				"the publish displaced bytes a mid-staging plant landed — classify-time silence was the finding's false negative")
-			assert.Equal(t, authorizedOverwriteWarning(dst), filepath.ToSlash(res.Warnings[0]))
+			assert.Equal(t, filepath.ToSlash(authorizedOverwriteWarning(dst)), filepath.ToSlash(res.Warnings[0]))
 			content, err := afero.ReadFile(fs, dst)
 			require.NoError(t, err)
 			assert.Equal(t, []byte("winner-bytes"), content,

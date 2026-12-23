@@ -31,3 +31,13 @@ func (o *applyOrchImpl) resolveLinkMode(ctx context.Context, cmd ApplyCmd) Apply
 	})
 	return cmd
 }
+
+// explicitLinkMode returns the resolved mode for the organizer, which resolves
+// again. There an empty mode means "unset" and takes the configured default, so
+// a resolved copy is passed as an explicit one.
+func explicitLinkMode(org any, cmd ApplyCmd) organizer.LinkMode {
+	if _, ok := org.(linkModeResolver); ok && !cmd.Organize.MoveFiles && cmd.Organize.LinkMode == organizer.LinkModeNone {
+		return organizer.LinkModeCopy
+	}
+	return cmd.Organize.LinkMode
+}

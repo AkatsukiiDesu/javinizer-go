@@ -714,11 +714,14 @@ func (s *organizeStrategy) Execute(plan *OrganizePlan) (*OrganizeResult, error) 
 				} else {
 					srcSnapshot, _ = s.fs.Stat(plan.SourcePath)
 				}
+				// Compared before the Remove too: on Windows os.SameFile opens the
+				// path on first use, which fails once the name is gone.
+				occupantIsAlias := linkInstallOccupantIsSnapshotAlias(srcSnapshot, linfo)
 				rmErr := s.fs.Remove(plan.TargetPath)
 				if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 					return fmt.Errorf("failed to prepare target path for link: %w", rmErr)
 				}
-				linkInstallOccupant := rmErr == nil && !linkInstallOccupantIsSnapshotAlias(srcSnapshot, linfo)
+				linkInstallOccupant := rmErr == nil && !occupantIsAlias
 				// The crumb binds AT THE DESTRUCTION — not at a later install
 				// success (PR #249 codex follow-up — F2): the authorized Remove
 				// above already displaced/destroyed the resident bytes, so even a

@@ -263,8 +263,8 @@ func TestSyncDir_ValidDir(t *testing.T) {
 }
 
 func TestSyncDir_NonexistentDir(t *testing.T) {
-	err := syncDir("/nonexistent/path/that/does/not/exist")
-	assert.Error(t, err)
+	err := syncDir(filepath.Join(t.TempDir(), "missing"))
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to open directory for sync")
 }
 

@@ -2,6 +2,7 @@ package scrape
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/javinizer/javinizer-go/internal/database"
@@ -39,7 +40,7 @@ func (s *Scraper) tryCache(ctx context.Context, cmd ScrapeCmd, actressRepo datab
 		targetLang := s.cfg.TranslationTargetLang
 		hasValidTranslation := false
 		for _, trans := range cached.Translations {
-			if trans.Language == targetLang && trans.SettingsHash == currentHash {
+			if strings.EqualFold(strings.TrimSpace(trans.Language), targetLang) && trans.SettingsHash == currentHash {
 				hasValidTranslation = true
 				break
 			}

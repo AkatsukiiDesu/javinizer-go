@@ -42,7 +42,9 @@ type translationError struct {
 	// For all other kinds, StatusCode is 0 and should be ignored.
 	StatusCode int
 	Message    string
-	Cause      error
+	// Transport marks a failure to reach the provider or read its response.
+	Transport bool
+	Cause     error
 }
 
 func (e *translationError) Error() string {

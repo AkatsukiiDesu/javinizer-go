@@ -105,7 +105,7 @@ func TestRun_Integration_InvalidPath(t *testing.T) {
 	configPath, _ := createOfflineSortConfig(t, nil)
 
 	cmd := sort.NewCommand()
-	err := sort.Run(cmd, []string{"/nonexistent/path/that/does/not/exist"}, configPath)
+	err := sort.Run(cmd, []string{filepath.Join(t.TempDir(), "missing")}, configPath)
 
 	// Should return error for invalid path
 	assert.Error(t, err)

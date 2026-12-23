@@ -13,6 +13,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"testing"
 
@@ -167,6 +168,9 @@ func TestMoveFileFsDestReplaced(t *testing.T) {
 		content, err := os.ReadFile(dst)
 		require.NoError(t, err)
 		assert.Equal(t, []byte("shared-bytes"), content)
+		if runtime.GOOS == "windows" {
+			return // Windows really renames, so the source name is gone
+		}
 		srcContent, err := os.ReadFile(src)
 		require.NoError(t, err)
 		assert.Equal(t, []byte("shared-bytes"), srcContent)

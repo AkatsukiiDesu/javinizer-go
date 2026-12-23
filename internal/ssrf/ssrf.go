@@ -159,6 +159,10 @@ func isPrivateIP(ip net.IP) bool {
 	if ip.IsUnspecified() {
 		return true
 	}
+	if v4 := ip.To4(); v4 != nil {
+		// 0.0.0.0/8 (this host) and 100.64.0.0/10 (carrier NAT, Tailscale).
+		return v4[0] == 0 || (v4[0] == 100 && v4[1]&0xc0 == 64)
+	}
 	return false
 }
 

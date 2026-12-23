@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -98,6 +99,9 @@ func TestWebCommandReportsListenFailure(t *testing.T) {
 // request body. Keep that body unfinished to exercise the real shutdown timeout
 // deterministically, rather than guessing when a request became active.
 func TestWebCommandReportsShutdownDeadline(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("an undrained server keeps its database open by design, and Windows cannot delete open files")
+	}
 	if testing.Short() {
 		t.Skip("exercises the production 10-second graceful shutdown deadline")
 	}

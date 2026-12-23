@@ -134,7 +134,7 @@ func newTranslationHTTPClient() *http.Client {
 			MaxIdleConns:        10,
 			IdleConnTimeout:     30 * time.Second,
 			DisableCompression:  false,
-			MaxIdleConnsPerHost: 2,
+			MaxIdleConnsPerHost: 10, // matches a typical number of concurrent scrape workers
 		},
 	}
 }
@@ -158,6 +158,10 @@ func mergeOrAppendTranslation(
 
 		if overwrite {
 			existing[i] = mergeTranslationFields(existing[i], incoming)
+		} else if incoming.SettingsHash != "" {
+			// Keep the existing text, but record that these settings were handled;
+			// otherwise every cache hit translates the movie again.
+			existing[i].SettingsHash = incoming.SettingsHash
 		}
 		return existing
 	}

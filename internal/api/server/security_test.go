@@ -307,7 +307,7 @@ func TestIsSameOrigin(t *testing.T) {
 				Host: tt.requestHost,
 			}
 
-			result := isSameOrigin(tt.origin, req)
+			result := isSameOrigin(tt.origin, req, nil)
 			assert.Equal(t, tt.expectedMatch, result)
 		})
 	}

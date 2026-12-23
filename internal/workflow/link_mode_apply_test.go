@@ -85,3 +85,13 @@ func TestFencedApply_DefaultLinkReplaceAndUndo(t *testing.T) {
 	assert.Equal(t, "older release", string(got), "Undo restores the replaced video")
 	assert.FileExists(t, env.source)
 }
+
+// Without a fence the organizer resolves the link mode a second time; a resolved
+// copy must not turn back into "unset" and pick up the configured default.
+func TestUnfencedOrganize_ExplicitCopyIsNotLinked(t *testing.T) {
+	env, cmd := linkApplyEnv(t, "unfenced-copy", organizer.LinkModeAuto)
+	cmd.Organize.LinkMode = organizer.LinkModeCopy
+	state := &applyPipelineState{movie: cmd.Movie}
+	require.NoError(t, env.orch.stepOrganize(t.Context(), env.orch.resolveLinkMode(t.Context(), cmd), state, &stepCompletion{}))
+	assert.False(t, sameFile(t, env.source, state.organizeResult.NewPath))
+}

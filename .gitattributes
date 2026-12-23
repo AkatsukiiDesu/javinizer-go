@@ -1,0 +1,3 @@
+# Migration checksums and shell scripts depend on LF, including in Windows checkouts.
+*.sql text eol=lf
+*.sh text eol=lf

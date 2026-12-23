@@ -485,7 +485,7 @@ func (o *applyOrchImpl) stepOrganize(ctx context.Context, cmd ApplyCmd, state *a
 		DestDir:          cmd.DestPath,
 		ForceUpdate:      cmd.Organize.ForceUpdate,
 		MoveFiles:        cmd.Organize.MoveFiles,
-		LinkMode:         cmd.Organize.LinkMode,
+		LinkMode:         explicitLinkMode(o.organizer, cmd),
 		DryRun:           cmd.DryRun,
 		OperationMode:    cmd.OperationMode,
 		ForceRenameFile:  cmd.Organize.ForceRenameFile,

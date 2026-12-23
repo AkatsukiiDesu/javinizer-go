@@ -2951,7 +2951,7 @@ translated
 		assert.NotContains(t, capturedBody, "enable_thinking")
 	})
 
-	t.Run("llama.cpp uses enable_thinking field", func(t *testing.T) {
+	t.Run("llama.cpp uses chat_template_kwargs", func(t *testing.T) {
 		var capturedBody map[string]interface{}
 		thinkingEnabled := false
 
@@ -2994,8 +2994,8 @@ translated
 		require.NoError(t, err)
 		assert.Equal(t, []string{"translated"}, result)
 
-		assert.Equal(t, false, capturedBody["enable_thinking"])
-		assert.NotContains(t, capturedBody, "chat_template_kwargs")
+		assert.Equal(t, map[string]any{"enable_thinking": false, "thinking": false}, capturedBody["chat_template_kwargs"])
+		assert.NotContains(t, capturedBody, "enable_thinking", "llama.cpp ignores the top-level field")
 		assert.NotContains(t, capturedBody, "reasoning_effort")
 	})
 

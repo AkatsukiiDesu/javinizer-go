@@ -20,61 +20,33 @@ const (
 )
 
 // buildOpenAICompatibleThinkingStrategies returns the ordered list of thinking
-// strategies to try for the given backend type and configuration.
-func buildOpenAICompatibleThinkingStrategies(baseURL, model string, cfg config.OpenAICompatibleTranslationConfig) []openAICompatibleThinkingStrategy {
-	switch cfg.NormalizedBackendType() {
-	case "vllm":
-		return []openAICompatibleThinkingStrategy{
-			openAICompatibleThinkingStrategyChatTemplateKwargs,
-			openAICompatibleThinkingStrategyReasoningEffort,
-			openAICompatibleThinkingStrategyEnableThinking,
-			openAICompatibleThinkingStrategyNone,
-		}
-	case "ollama":
+// strategies to try for the given backend type and configuration. The next one
+// is only tried when the server rejects a request, so the first must be one the
+// backend acts on. llama.cpp silently ignores a top-level enable_thinking.
+func buildOpenAICompatibleThinkingStrategies(baseURL, _ string, cfg config.OpenAICompatibleTranslationConfig) []openAICompatibleThinkingStrategy {
+	backend := cfg.NormalizedBackendType()
+	if backend == "ollama" || (!isKnownBackendType(backend) && looksLikeOllamaBaseURL(baseURL)) {
 		return []openAICompatibleThinkingStrategy{
 			openAICompatibleThinkingStrategyReasoningEffort,
 			openAICompatibleThinkingStrategyChatTemplateKwargs,
-			openAICompatibleThinkingStrategyEnableThinking,
-			openAICompatibleThinkingStrategyNone,
-		}
-	case "llama.cpp":
-		return []openAICompatibleThinkingStrategy{
-			openAICompatibleThinkingStrategyEnableThinking,
-			openAICompatibleThinkingStrategyChatTemplateKwargs,
-			openAICompatibleThinkingStrategyReasoningEffort,
-			openAICompatibleThinkingStrategyNone,
-		}
-	case "other":
-		return []openAICompatibleThinkingStrategy{
-			openAICompatibleThinkingStrategyChatTemplateKwargs,
-			openAICompatibleThinkingStrategyReasoningEffort,
 			openAICompatibleThinkingStrategyEnableThinking,
 			openAICompatibleThinkingStrategyNone,
 		}
 	}
+	return []openAICompatibleThinkingStrategy{
+		openAICompatibleThinkingStrategyChatTemplateKwargs,
+		openAICompatibleThinkingStrategyReasoningEffort,
+		openAICompatibleThinkingStrategyEnableThinking,
+		openAICompatibleThinkingStrategyNone,
+	}
+}
 
-	switch {
-	case looksLikeOllamaBaseURL(baseURL):
-		return []openAICompatibleThinkingStrategy{
-			openAICompatibleThinkingStrategyReasoningEffort,
-			openAICompatibleThinkingStrategyChatTemplateKwargs,
-			openAICompatibleThinkingStrategyEnableThinking,
-			openAICompatibleThinkingStrategyNone,
-		}
-	case looksLikeLlamaCppBackend(baseURL, model):
-		return []openAICompatibleThinkingStrategy{
-			openAICompatibleThinkingStrategyEnableThinking,
-			openAICompatibleThinkingStrategyChatTemplateKwargs,
-			openAICompatibleThinkingStrategyReasoningEffort,
-			openAICompatibleThinkingStrategyNone,
-		}
+func isKnownBackendType(backend string) bool {
+	switch backend {
+	case "vllm", "ollama", "llama.cpp", "other":
+		return true
 	default:
-		return []openAICompatibleThinkingStrategy{
-			openAICompatibleThinkingStrategyChatTemplateKwargs,
-			openAICompatibleThinkingStrategyReasoningEffort,
-			openAICompatibleThinkingStrategyEnableThinking,
-			openAICompatibleThinkingStrategyNone,
-		}
+		return false
 	}
 }
 
@@ -124,20 +96,4 @@ func looksLikeOllamaBaseURL(baseURL string) bool {
 
 	host := strings.ToLower(parsed.Host)
 	return strings.Contains(host, "ollama") || strings.HasSuffix(host, ":11434")
-}
-
-// looksLikeLlamaCppBackend heuristically detects a llama.cpp server from its
-// URL or model name.
-func looksLikeLlamaCppBackend(baseURL, model string) bool {
-	parsed, err := url.Parse(strings.TrimSpace(baseURL))
-	if err == nil {
-		host := strings.ToLower(parsed.Host)
-		path := strings.ToLower(parsed.Path)
-		if strings.Contains(host, "llama") || strings.Contains(path, "llama") {
-			return true
-		}
-	}
-
-	model = strings.ToLower(strings.TrimSpace(model))
-	return strings.Contains(model, ".gguf") || strings.Contains(model, "gguf")
 }

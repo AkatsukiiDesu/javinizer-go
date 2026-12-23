@@ -171,6 +171,10 @@ func TestTranslationEndpoints_ResolveRedactedAPIKeys(t *testing.T) {
 	cfg.Metadata.Translation.OpenAICompatible.APIKey = "real-compat-key"
 	cfg.Metadata.Translation.Anthropic.APIKey = "real-anthropic-key"
 	cfg.Metadata.Translation.DeepL.APIKey = "real-deepl-key"
+	cfg.Metadata.Translation.OpenAI.BaseURL = upstream.URL
+	cfg.Metadata.Translation.OpenAICompatible.BaseURL = upstream.URL
+	cfg.Metadata.Translation.Anthropic.BaseURL = upstream.URL
+	cfg.Metadata.Translation.DeepL.BaseURL = upstream.URL
 
 	deps := newTestDeps(cfg)
 	router := gin.New()
@@ -234,10 +238,11 @@ func TestTranslationEndpoints_ResolveRedactedAPIKeys(t *testing.T) {
 	})
 
 	t.Run("resolveTranslationAPIKey handles nil deps, uninitialized config, and unknown provider", func(t *testing.T) {
-		assert.Equal(t, "", resolveTranslationAPIKey(nil, "openai", models.RedactedValue))
-		assert.Equal(t, "", resolveTranslationAPIKey(&core.APIDeps{CoreDeps: &commandutil.CoreDeps{}}, "openai", models.RedactedValue))
-		assert.Equal(t, "", resolveTranslationAPIKey(deps, "unknown", models.RedactedValue))
-		assert.Equal(t, "plain-key", resolveTranslationAPIKey(deps, "openai", " plain-key "))
+		assert.Equal(t, "", resolveTranslationAPIKey(nil, "openai", "https://api.openai.com/v1", models.RedactedValue))
+		assert.Equal(t, "", resolveTranslationAPIKey(&core.APIDeps{CoreDeps: &commandutil.CoreDeps{}}, "openai", "https://api.openai.com/v1", models.RedactedValue))
+		assert.Equal(t, "", resolveTranslationAPIKey(deps, "unknown", "", models.RedactedValue))
+		assert.Equal(t, "plain-key", resolveTranslationAPIKey(deps, "openai", "http://other.example", " plain-key "))
+		assert.Equal(t, "", resolveTranslationAPIKey(deps, "openai", "http://attacker.example/v1", models.RedactedValue))
 	})
 }
 

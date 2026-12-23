@@ -150,7 +150,7 @@ func TestRun_Integration_InvalidPath(t *testing.T) {
 	configPath, _ := createOfflineUpdateConfig(t, false)
 
 	cmd := update.NewCommand()
-	err := update.Run(cmd, []string{"/nonexistent/path/that/does/not/exist"}, configPath)
+	err := update.Run(cmd, []string{filepath.Join(t.TempDir(), "missing")}, configPath)
 
 	// Should return error for invalid path
 	assert.Error(t, err)

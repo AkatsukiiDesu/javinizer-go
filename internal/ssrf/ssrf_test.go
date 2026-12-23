@@ -34,6 +34,10 @@ func TestIsPrivateIP(t *testing.T) {
 		{"unspecified 0.0.0.0", "0.0.0.0", true},
 		{"172.15.x not RFC1918", "172.15.0.1", false},
 		{"172.32.x not RFC1918", "172.32.0.1", false},
+		{"0.0.0.0/8", "0.1.2.3", true},
+		{"carrier NAT lower bound", "100.64.0.1", true},
+		{"carrier NAT upper bound", "100.127.255.255", true},
+		{"100.128.x is public", "100.128.0.1", false},
 	}
 
 	for _, tc := range testCases {

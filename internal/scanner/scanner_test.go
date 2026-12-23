@@ -498,7 +498,7 @@ func TestScanner_NonExistentPath(t *testing.T) {
 	}
 	scanner := NewScanner(afero.NewOsFs(), cfg)
 
-	_, err := scanner.Scan("/nonexistent/path/that/does/not/exist")
+	_, err := scanner.Scan(filepath.Join(t.TempDir(), "missing"))
 	if err == nil {
 		t.Error("Expected error for non-existent path, got nil")
 	}

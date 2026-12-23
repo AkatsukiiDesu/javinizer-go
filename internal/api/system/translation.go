@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -60,7 +61,7 @@ func getTranslationModels(deps *core.APIDeps) gin.HandlerFunc {
 
 		provider := strings.ToLower(strings.TrimSpace(req.Provider))
 		baseURL := strings.TrimSpace(req.BaseURL)
-		apiKey := resolveTranslationAPIKey(deps, provider, req.APIKey)
+		apiKey := resolveTranslationAPIKey(deps, provider, baseURL, req.APIKey)
 
 		switch provider {
 		case "openai", "openai-compatible":
@@ -107,7 +108,9 @@ func fetchOpenAICompatibleModels(ctx context.Context, baseURL, apiKey string) ([
 	if err != nil {
 		return nil, err
 	}
-	httpReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(apiKey))
+	if key := strings.TrimSpace(apiKey); key != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+key)
+	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
 	client := newTranslationHTTPClient(20 * time.Second)
@@ -255,7 +258,7 @@ func getDeepLUsage(deps *core.APIDeps) gin.HandlerFunc {
 			return
 		}
 
-		apiKey := resolveTranslationAPIKey(deps, "deepl", req.APIKey)
+		apiKey := resolveTranslationAPIKey(deps, "deepl", strings.TrimSpace(req.BaseURL), req.APIKey)
 		if apiKey == "" {
 			c.JSON(http.StatusBadRequest, contracts.ErrorResponse{Error: "api_key is required"})
 			return
@@ -271,7 +274,10 @@ func getDeepLUsage(deps *core.APIDeps) gin.HandlerFunc {
 	}
 }
 
-func resolveTranslationAPIKey(deps *core.APIDeps, provider, requestedKey string) string {
+// resolveTranslationAPIKey swaps the redacted placeholder for the saved key, but
+// only for the saved base URL or the provider's own API: a caller must not be
+// able to have the key sent to a server of their choosing.
+func resolveTranslationAPIKey(deps *core.APIDeps, provider, baseURL, requestedKey string) string {
 	trimmed := strings.TrimSpace(requestedKey)
 	if trimmed != models.RedactedValue {
 		return trimmed
@@ -279,19 +285,26 @@ func resolveTranslationAPIKey(deps *core.APIDeps, provider, requestedKey string)
 	if deps == nil || deps.CoreDeps == nil || !deps.CoreDeps.HasConfig() {
 		return ""
 	}
-	cfg := deps.CoreDeps.GetConfig()
+	saved := deps.CoreDeps.GetConfig().Metadata.Translation
+	var key, savedURL string
+	var official []string
 	switch provider {
 	case "openai":
-		return strings.TrimSpace(cfg.Metadata.Translation.OpenAI.APIKey)
+		key, savedURL, official = saved.OpenAI.APIKey, saved.OpenAI.BaseURL, []string{"https://api.openai.com/v1"}
 	case "openai-compatible":
-		return strings.TrimSpace(cfg.Metadata.Translation.OpenAICompatible.APIKey)
+		key, savedURL = saved.OpenAICompatible.APIKey, saved.OpenAICompatible.BaseURL
 	case "anthropic":
-		return strings.TrimSpace(cfg.Metadata.Translation.Anthropic.APIKey)
+		key, savedURL, official = saved.Anthropic.APIKey, saved.Anthropic.BaseURL, []string{"https://api.anthropic.com"}
 	case "deepl":
-		return strings.TrimSpace(cfg.Metadata.Translation.DeepL.APIKey)
+		key, savedURL, official = saved.DeepL.APIKey, saved.DeepL.BaseURL, []string{"", "https://api.deepl.com", "https://api-free.deepl.com"}
 	default:
 		return ""
 	}
+	requested := strings.TrimRight(baseURL, "/")
+	if requested != strings.TrimRight(strings.TrimSpace(savedURL), "/") && !slices.Contains(official, requested) {
+		return ""
+	}
+	return strings.TrimSpace(key)
 }
 
 func fetchDeepLUsage(ctx context.Context, baseURL, apiKey string) (*DeepLUsageResponse, error) {

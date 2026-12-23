@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -18,7 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestCancelBatchJobCleanupWaitsForCompletionOrDeadline(t *testing.T) {
+func TestCancelBatchJobCleanupWaitsForWorkersToStop(t *testing.T) {
 	for _, completes := range []bool{true, false} {
 		name := "deadline"
 		if completes {
@@ -38,11 +39,12 @@ func TestCancelBatchJobCleanupWaitsForCompletionOrDeadline(t *testing.T) {
 				require.NoError(t, afero.WriteFile(fs, filepath.Join(posterDir, "poster.jpg"), []byte("poster"), 0644))
 				require.NoError(t, fs.MkdirAll(filepath.Dir(otherPoster), 0755))
 				require.NoError(t, afero.WriteFile(fs, otherPoster, []byte("preserve"), 0644))
-				done := make(chan struct{})
+				var phase atomic.Value
+				phase.Store("scrape")
 				job := workermocks.NewMockBatchJobInterface(t)
 				job.EXPECT().GetStatus().Return(&worker.BatchJobStatus{Status: models.JobStatusRunning, TempDir: root}).Twice()
 				job.EXPECT().Cancel().Once()
-				job.EXPECT().Done().Return((<-chan struct{})(done)).Once()
+				job.EXPECT().GetCurrentPhase().RunAndReturn(func() string { return phase.Load().(string) })
 				job.EXPECT().GetID().Return(jobID)
 				job.EXPECT().GetProfileID().Return("").Maybe()
 				deps.JobStore = &excludeEdgeStore{job: job}
@@ -52,20 +54,21 @@ func TestCancelBatchJobCleanupWaitsForCompletionOrDeadline(t *testing.T) {
 				router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/batch/"+jobID+"/cancel", nil))
 				require.Equal(t, http.StatusOK, response.Code)
 				synctest.Wait()
-				time.Sleep(4 * time.Second)
+				time.Sleep(time.Minute)
 				synctest.Wait()
 				exists, err := afero.DirExists(fs, posterDir)
 				require.NoError(t, err)
 				require.True(t, exists, "posters must remain while the cancelled worker has not stopped")
 				if completes {
-					close(done)
-				} else {
+					phase.Store("")
 					time.Sleep(time.Second)
+				} else {
+					time.Sleep(cancelDrainTimeout)
 				}
 				synctest.Wait()
 				exists, err = afero.Exists(fs, posterDir)
 				require.NoError(t, err)
-				require.False(t, exists, "cleanup must run on completion or after the five-second deadline")
+				require.Equal(t, !completes, exists, "posters go once the workers stop, and stay if they never do")
 				data, err := afero.ReadFile(fs, otherPoster)
 				require.NoError(t, err)
 				require.Equal(t, "preserve", string(data))

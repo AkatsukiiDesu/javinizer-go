@@ -11,13 +11,14 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 
+	"github.com/javinizer/javinizer-go/internal/api/auth"
 	"github.com/javinizer/javinizer-go/internal/api/core"
 	"github.com/javinizer/javinizer-go/internal/config"
 	"github.com/javinizer/javinizer-go/internal/logging"
 )
 
 // isSameOrigin checks if the origin matches the request host (same-origin).
-func isSameOrigin(origin string, r *http.Request) bool {
+func isSameOrigin(origin string, r *http.Request, trustedProxies []string) bool {
 	if origin == "" {
 		return true
 	}
@@ -28,7 +29,7 @@ func isSameOrigin(origin string, r *http.Request) bool {
 	}
 
 	reqScheme := "http"
-	if r.TLS != nil {
+	if r.TLS != nil || auth.ForwardedHTTPS(r, trustedProxies) {
 		reqScheme = "https"
 	}
 
@@ -119,7 +120,7 @@ func NewServer(rt *core.APIRuntime) *gin.Engine {
 		CheckOrigin: func(r *http.Request) bool {
 			origin := r.Header.Get("Origin")
 			allowedOrigins := rt.GetAPIConfig().AllowedOrigins
-			if origin != "" && isSameOrigin(origin, r) {
+			if origin != "" && isSameOrigin(origin, r, rt.GetAPIConfig().TrustedProxies) {
 				return true
 			}
 			if len(allowedOrigins) == 0 && origin == "" {
@@ -178,7 +179,10 @@ func serveScalarDocs(c *gin.Context) {
     <script
       id="api-reference"
       data-url="/docs/openapi.json"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
+    <script
+      src="https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.89.0"
+      integrity="sha384-xe2T/vWpnA8/GyHv6E94/qAF/Ajwj9UzVI2Q5fRon0voFzu5RRIIc+3+XDsFp5zB"
+      crossorigin="anonymous"></script>
   </body>
 </html>`
 	c.Header("Content-Type", "text/html; charset=utf-8")

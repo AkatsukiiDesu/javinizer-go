@@ -2,6 +2,7 @@ package scrape
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/javinizer/javinizer-go/internal/config"
@@ -117,7 +118,7 @@ func ConfigFromAppConfig(cfg *config.Config) *Config {
 		ScrapersPriority:        cfg.Scrapers.Priority,
 		ScreenshotPriority:      cfg.Metadata.Priority.PerFieldOverride("screenshot_url"),
 		TranslationEnabled:      cfg.Metadata.Translation.Enabled,
-		TranslationTargetLang:   cfg.Metadata.Translation.TargetLanguage,
+		TranslationTargetLang:   strings.ToLower(strings.TrimSpace(cfg.Metadata.Translation.TargetLanguage)),
 		ActressDBEnabled:        cfg.Metadata.ActressDatabase.Enabled,
 		ScrapeActress:           cfg.Scrapers.ScrapeActress,
 		UserAgent:               cfg.Scrapers.UserAgent,

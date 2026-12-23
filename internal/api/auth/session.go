@@ -336,7 +336,12 @@ func isSecureRequest(r *http.Request, cfg *core.SecurityNarrowConfig) bool {
 	if cfg != nil && cfg.ForceSecureCookies {
 		return true
 	}
-	if cfg != nil && len(cfg.TrustedProxies) > 0 {
+	return cfg != nil && ForwardedHTTPS(r, cfg.TrustedProxies)
+}
+
+// ForwardedHTTPS reports whether a trusted proxy received this request over HTTPS.
+func ForwardedHTTPS(r *http.Request, trustedProxies []string) bool {
+	if len(trustedProxies) > 0 {
 		forwarded := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
 		if strings.EqualFold(forwarded, "https") {
 			clientIP := r.RemoteAddr
@@ -344,7 +349,7 @@ func isSecureRequest(r *http.Request, cfg *core.SecurityNarrowConfig) bool {
 				clientIP = host
 			}
 			parsedClientIP := net.ParseIP(clientIP)
-			for _, trusted := range cfg.TrustedProxies {
+			for _, trusted := range trustedProxies {
 				if isTrustedProxyIP(clientIP, parsedClientIP, trusted) {
 					return true
 				}

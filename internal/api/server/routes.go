@@ -86,7 +86,7 @@ func registerCORSMiddleware(router *gin.Engine, rt *core.APIRuntime) {
 		origin := c.Request.Header.Get("Origin")
 		allowedOrigins := rt.GetAPIConfig().AllowedOrigins
 
-		if origin != "" && isSameOrigin(origin, c.Request) {
+		if origin != "" && isSameOrigin(origin, c.Request, rt.GetAPIConfig().TrustedProxies) {
 			c.Writer.Header().Set("Access-Control-Allow-Origin", origin)
 			c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
 			c.Writer.Header().Add("Vary", "Origin")
@@ -125,10 +125,14 @@ func registerCoreRoutes(router *gin.Engine, rt *core.APIRuntime) {
 	realtime.RegisterRoutes(router, rt, auth.RequireTokenOrSession(rt))
 }
 
+// maxRequestBody covers the largest JSON payloads (config, imports, movie edits).
+const maxRequestBody = 10 << 20
+
 func registerAPIV1Routes(router *gin.Engine, rt *core.APIRuntime) {
 	deps := rt.Deps()
 
 	v1 := router.Group("/api/v1")
+	v1.Use(middleware.LimitBody(maxRequestBody, "/api/v1/r18dev/dump/upload")) // the dump upload sets its own limit
 	auth.RegisterPublicRoutes(v1, rt)
 
 	protected := v1.Group("")

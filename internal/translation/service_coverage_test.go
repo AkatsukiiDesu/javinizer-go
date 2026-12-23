@@ -202,13 +202,6 @@ func TestLooksLikeOllamaBaseURL_InvalidURL(t *testing.T) {
 	assert.False(t, looksLikeOllamaBaseURL("://not-a-url"))
 }
 
-func TestLooksLikeLlamaCppBackend(t *testing.T) {
-	assert.True(t, looksLikeLlamaCppBackend("http://llama-server:8080", ""))
-	assert.True(t, looksLikeLlamaCppBackend("", "model.gguf"))
-	assert.True(t, looksLikeLlamaCppBackend("", "my-gguf-model"))
-	assert.False(t, looksLikeLlamaCppBackend("http://localhost:8080", "gpt-4"))
-}
-
 func TestExtractContentString_Empty(t *testing.T) {
 	assert.Equal(t, "", extractContentString(nil))
 	assert.Equal(t, "", extractContentString(json.RawMessage{}))
@@ -261,7 +254,7 @@ func TestBuildOpenAICompatibleThinkingStrategies_OllamaAutoDetect(t *testing.T) 
 func TestBuildOpenAICompatibleThinkingStrategies_LlamaCppAutoDetect(t *testing.T) {
 	strategies := buildOpenAICompatibleThinkingStrategies("http://llama-host:8080", "model", openAICompatibleConfig{})
 	assert.NotEmpty(t, strategies)
-	assert.Equal(t, openAICompatibleThinkingStrategyEnableThinking, strategies[0])
+	assert.Equal(t, openAICompatibleThinkingStrategyChatTemplateKwargs, strategies[0])
 }
 
 func TestParseLLMTranslationPayload_CompactFormat(t *testing.T) {
